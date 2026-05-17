@@ -1,0 +1,31 @@
+set(REQUIRED_COMPONENTS log freertos esp_idf_lib_helpers)
+
+if(CONFIG_I2CDEV_USE_LEGACY_DRIVER)
+    set(USE_LEGACY_DRIVER TRUE)
+elseif(NOT DEFINED IDF_VERSION_MAJOR)
+    set(USE_LEGACY_DRIVER TRUE)
+elseif(IDF_VERSION_MAJOR LESS 5)
+    set(USE_LEGACY_DRIVER TRUE)
+elseif(IDF_VERSION_MAJOR EQUAL 5 AND IDF_VERSION_MINOR LESS 2)
+    set(USE_LEGACY_DRIVER TRUE)
+else()
+    set(USE_LEGACY_DRIVER FALSE)
+endif()
+
+if(USE_LEGACY_DRIVER)
+    set(SRCS "i2cdev_legacy.c")
+    list(APPEND REQUIRED_COMPONENTS driver)
+    message(STATUS "local i2cdev: using legacy I2C driver")
+elseif(IDF_VERSION_MAJOR EQUAL 5 AND IDF_VERSION_MINOR LESS 3)
+    set(SRCS "i2cdev.c")
+    list(APPEND REQUIRED_COMPONENTS driver)
+    message(STATUS "local i2cdev: using new i2c_master driver via driver component")
+else()
+    set(SRCS "i2cdev.c")
+    list(APPEND REQUIRED_COMPONENTS esp_driver_gpio esp_driver_i2c)
+    message(STATUS "local i2cdev: using new i2c_master driver via split esp_driver components")
+endif()
+
+idf_component_register(SRCS ${SRCS}
+                    INCLUDE_DIRS "."
+                    REQUIRES ${REQUIRED_COMPONENTS})
