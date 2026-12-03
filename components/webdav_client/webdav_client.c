@@ -1,4 +1,5 @@
 #include "webdav_client.h"
+#include "wifi_manager.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -567,6 +568,7 @@ static esp_err_t perform_webdav_file_put(const echo_config_t *config,
             }
 
             bytes_sent += bytes_read;
+            wifi_manager_note_transfer_progress();
         }
     }
 

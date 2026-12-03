@@ -434,6 +434,23 @@ esp_err_t config_store_save(const echo_config_t *config)
     return err;
 }
 
+uint8_t config_store_pcm_profile(void)
+{
+    nvs_handle_t handle;
+    uint8_t profile = 1;
+    if (nvs_open(CONFIG_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+        if (nvs_get_u8(handle, "pcm_profile", &profile) != ESP_OK) profile = 1;
+        nvs_close(handle);
+    }
+    return profile >= 1 && profile <= 4 ? profile : 1;
+}
+
+esp_err_t config_store_set_pcm_profile(uint8_t profile)
+{
+    if (profile < 1 || profile > 4) return ESP_ERR_INVALID_ARG;
+    return config_store_set_u8_key("pcm_profile", profile, "PCM profile saved");
+}
+
 esp_err_t config_store_set_audio_gain(uint32_t gain_q8)
 {
     if (!config_store_is_audio_gain_allowed(gain_q8)) {

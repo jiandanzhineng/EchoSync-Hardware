@@ -37,6 +37,8 @@ esp_err_t config_store_init(void);
 void config_store_get_defaults(echo_config_t *out);
 esp_err_t config_store_load(echo_config_t *out);
 esp_err_t config_store_save(const echo_config_t *config);
+uint8_t config_store_pcm_profile(void);
+esp_err_t config_store_set_pcm_profile(uint8_t profile);
 esp_err_t config_store_set_audio_gain(uint32_t gain_q8);
 esp_err_t config_store_set_agc_enabled(uint8_t agc_enabled);
 esp_err_t config_store_set_agc_target(uint32_t agc_target_q8);

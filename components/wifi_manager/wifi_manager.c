@@ -1,6 +1,7 @@
 #include "wifi_manager.h"
 
 #include <stdio.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <time.h>
 
@@ -41,6 +42,7 @@ static bool s_sta_configured;
 static bool s_sta_connecting;
 static bool s_sta_connected;
 static bool s_sntp_syncing;
+static bool s_sntp_worker_alive;
 static bool s_time_synced;
 static bool s_reload_requested;
 static TickType_t s_next_retry_tick;
@@ -301,10 +303,8 @@ static esp_err_t wifi_manager_try_connect(void)
     return ESP_OK;
 }
 
-#if !WIFI_MANAGER_BATTERY_DEBUG
-static void wifi_manager_stop_runtime(void)
+static bool wifi_manager_stop_runtime(void)
 {
-    esp_netif_sntp_deinit();
 
     esp_err_t err = esp_wifi_disconnect();
     if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED && err != ESP_ERR_WIFI_NOT_INIT) {
@@ -314,6 +314,7 @@ static void wifi_manager_stop_runtime(void)
     err = esp_wifi_stop();
     if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STOPPED && err != ESP_ERR_WIFI_NOT_INIT) {
         ESP_LOGW(TAG, "Failed to stop WiFi: %s", esp_err_to_name(err));
+        return false;
     }
 
     portENTER_CRITICAL(&s_wifi_lock);
@@ -329,13 +330,12 @@ static void wifi_manager_stop_runtime(void)
     wifi_manager_set_error_locked(NULL);
     portEXIT_CRITICAL(&s_wifi_lock);
     wifi_manager_publish_state();
+    return true;
 }
-#endif
 
 #if WIFI_MANAGER_BATTERY_DEBUG
 static void wifi_manager_enter_battery_mode(void)
 {
-    esp_netif_sntp_deinit();
 
     if (s_wifi_started) {
         esp_err_t err = esp_wifi_disconnect();
@@ -478,11 +478,13 @@ static void wifi_manager_sntp_task(void *arg)
 {
     (void)arg;
 
-    esp_netif_sntp_deinit();
     const esp_sntp_config_t sntp_config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
     esp_err_t err = esp_netif_sntp_init(&sntp_config);
     if (err != ESP_OK) {
         wifi_manager_finish_sntp_attempt(false, "sntp init failed, retrying");
+        portENTER_CRITICAL(&s_wifi_lock);
+        s_sntp_worker_alive = false;
+        portEXIT_CRITICAL(&s_wifi_lock);
         vTaskDelete(NULL);
         return;
     }
@@ -527,7 +529,11 @@ static void wifi_manager_sntp_task(void *arg)
                  WIFI_MANAGER_SNTP_RETRY_INTERVAL_MS / 1000);
     }
 
+    // Only the worker which owns the SNTP wait semaphore may release it.
     esp_netif_sntp_deinit();
+    portENTER_CRITICAL(&s_wifi_lock);
+    s_sntp_worker_alive = false;
+    portEXIT_CRITICAL(&s_wifi_lock);
     vTaskDelete(NULL);
 }
 
@@ -536,7 +542,8 @@ static void wifi_manager_start_sntp_task(void)
     bool can_start = false;
 
     portENTER_CRITICAL(&s_wifi_lock);
-    if (s_sta_connected && !s_sntp_syncing && !s_time_synced) {
+    if (s_sta_connected && !s_sntp_worker_alive && !s_time_synced) {
+        s_sntp_worker_alive = true;
         s_sntp_syncing = true;
         s_time_synced = false;
         s_next_sntp_retry_tick = 0;
@@ -555,11 +562,38 @@ static void wifi_manager_start_sntp_task(void)
         s_sntp_syncing = false;
         s_next_sntp_retry_tick =
             xTaskGetTickCount() + pdMS_TO_TICKS(WIFI_MANAGER_SNTP_RETRY_INTERVAL_MS);
+        s_sntp_worker_alive = false;
         wifi_manager_set_error_locked("sntp task failed, retrying");
         portEXIT_CRITICAL(&s_wifi_lock);
         wifi_manager_publish_state();
         ESP_LOGE(TAG, "Failed to create SNTP task");
     }
+}
+
+// Only this task starts or stops Wi-Fi. The recorder waits for its acknowledgement.
+static atomic_bool s_upload_allowed;
+static atomic_bool s_quiet;
+static _Atomic(TickType_t) s_last_progress;
+
+void wifi_manager_note_transfer_progress(void)
+{
+    atomic_store(&s_last_progress, xTaskGetTickCount());
+}
+
+bool wifi_manager_upload_timed_out(void)
+{
+    return xTaskGetTickCount() - atomic_load(&s_last_progress) >= pdMS_TO_TICKS(45000);
+}
+
+void wifi_manager_allow_upload(bool allow)
+{
+    if (allow) wifi_manager_note_transfer_progress();
+    atomic_store(&s_upload_allowed, allow);
+}
+
+bool wifi_manager_recording_quiet(void)
+{
+    return !atomic_load(&s_upload_allowed) && atomic_load(&s_quiet);
 }
 
 static void wifi_manager_task(void *arg)
@@ -568,6 +602,16 @@ static void wifi_manager_task(void *arg)
     bool last_usb_present = false;
 
     while (1) {
+        if (!atomic_load(&s_upload_allowed)) {
+            if (!atomic_load(&s_quiet) && wifi_manager_stop_runtime()) {
+                atomic_store(&s_quiet, true);
+                ESP_LOGI(TAG, "WiFi off for PCM recording");
+            }
+            last_usb_present = false;
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        atomic_store(&s_quiet, false);
         bool usb_present = app_state_usb_present();
 
         bool reload_requested = false;
