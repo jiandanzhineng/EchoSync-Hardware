@@ -1,3 +1,5 @@
+#include <inttypes.h>
+
 #include "app_state.h"
 #include "battery_adc.h"
 #include "ble_config.h"
@@ -20,6 +22,9 @@
 #include "esp_sleep.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+
+#define MAIN_LOOP_ACTIVE_INTERVAL_MS 250
+#define MAIN_LOOP_BATTERY_INTERVAL_MS 2000
 
 static const char *TAG = "Main";
 
@@ -99,8 +104,46 @@ void app_main(void)
 
     ESP_LOGI(TAG, "EchoSync modules started");
 
+    TickType_t next_summary_tick = xTaskGetTickCount() + pdMS_TO_TICKS(6000);
     while (1) {
         handle_sleep_request();
-        vTaskDelay(pdMS_TO_TICKS(250));
+
+        TickType_t now = xTaskGetTickCount();
+        if ((int32_t)(now - next_summary_tick) >= 0) {
+            echo_app_status_t st;
+            app_state_get(&st);
+            ESP_LOGI(TAG,
+                     "Health: USB=%d CPU=%luMHz | Bat=%dmV(adc=%dmV,raw=%d,ok=%d,low=%d) | "
+                     "RTC=%04d-%02d-%02d_%02d:%02d:%02d(rdy=%d,val=%d,src=%s) | "
+                     "SD(ins=%d,mnt=%d,ok=%d,%s,%s,%" PRIu64 "/%" PRIu64 "MB,%lu-bit,%dkHz,files=%lu,err=%s) | "
+                     "Audio(rdy=%d,rec=%d,bytes=%" PRIu64 ",peak=%u,avg=%u,snd=%d,file=%s,err=%s) | "
+                     "BLE(rdy=%d,adv=%d,conn=%d) | WiFi(ap=%d,sta_cfg=%d,sta_conn=%d)",
+                     st.usb_present, (unsigned long)st.cpu_freq_mhz,
+                     st.battery_voltage_mv, st.adc_voltage_mv, st.adc_raw,
+                     st.battery_valid, st.battery_low,
+                     st.rtc_time.tm_year + 1900, st.rtc_time.tm_mon + 1, st.rtc_time.tm_mday,
+                     st.rtc_time.tm_hour, st.rtc_time.tm_min, st.rtc_time.tm_sec,
+                     st.rtc_ready, st.rtc_valid, app_state_time_source_name(st.rtc_source),
+                     st.sd_inserted, st.sd_mounted, st.sd_test_ok,
+                     st.sd_card_name, st.sd_card_type,
+                     st.sd_free_mb, st.sd_capacity_mb,
+                     (unsigned long)st.sd_bus_width, st.sd_real_freq_khz,
+                     (unsigned long)st.sd_recording_file_count,
+                     st.sd_last_error[0] ? st.sd_last_error : "-",
+                     st.audio_ready, st.audio_recording,
+                     st.audio_recorded_bytes,
+                     (unsigned)st.audio_peak_level, (unsigned)st.audio_average_level,
+                     st.audio_sound_detected,
+                     st.audio_last_file[0] ? st.audio_last_file : "-",
+                     st.audio_last_error[0] ? st.audio_last_error : "-",
+                     st.ble_ready, st.ble_advertising, st.ble_connected,
+                     st.wifi_ap_active, st.wifi_sta_configured, st.wifi_sta_connected);
+            next_summary_tick = now + pdMS_TO_TICKS(60000);
+        }
+
+        const uint32_t loop_delay_ms = (app_state_usb_present() || app_state_sleep_pending()) ?
+                                       MAIN_LOOP_ACTIVE_INTERVAL_MS :
+                                       MAIN_LOOP_BATTERY_INTERVAL_MS;
+        vTaskDelay(pdMS_TO_TICKS(loop_delay_ms));
     }
 }

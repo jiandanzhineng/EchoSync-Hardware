@@ -23,6 +23,7 @@
 static const char *TAG = "WiFiManager";
 
 #define WIFI_MANAGER_TASK_INTERVAL_MS 500
+#define WIFI_MANAGER_BATTERY_TASK_INTERVAL_MS 2000
 #define WIFI_MANAGER_RETRY_INTERVAL_MS 5000
 #define WIFI_MANAGER_SNTP_SYNC_WAIT_MS 2000
 #define WIFI_MANAGER_SNTP_RETRY_COUNT 10
@@ -566,32 +567,42 @@ static void wifi_manager_task(void *arg)
 {
     (void)arg;
     bool last_usb_present = false;
+    bool battery_idle_synced = false;
 
     while (1) {
         bool usb_present = app_state_usb_present();
 
         bool reload_requested = false;
+        bool wifi_started = false;
         portENTER_CRITICAL(&s_wifi_lock);
         reload_requested = s_reload_requested;
         s_reload_requested = false;
+        wifi_started = s_wifi_started;
         portEXIT_CRITICAL(&s_wifi_lock);
 
         if (!usb_present) {
-            if (last_usb_present || !s_wifi_started) {
 #if WIFI_MANAGER_BATTERY_DEBUG
+            if (last_usb_present || !wifi_started) {
                 wifi_manager_enter_battery_mode();
-#else
-                ESP_LOGI(TAG, "USB absent, stopping WiFi runtime");
-                wifi_manager_stop_runtime();
-#endif
             } else if (reload_requested) {
                 wifi_manager_apply_config(false);
             }
+#else
+            if (last_usb_present || wifi_started) {
+                ESP_LOGI(TAG, "USB absent, stopping WiFi runtime");
+                wifi_manager_stop_runtime();
+                battery_idle_synced = true;
+            } else if (!battery_idle_synced || reload_requested) {
+                wifi_manager_apply_config(false);
+                battery_idle_synced = true;
+            }
+#endif
             last_usb_present = false;
-            vTaskDelay(pdMS_TO_TICKS(WIFI_MANAGER_TASK_INTERVAL_MS));
+            vTaskDelay(pdMS_TO_TICKS(WIFI_MANAGER_BATTERY_TASK_INTERVAL_MS));
             continue;
         }
 
+        battery_idle_synced = false;
         if (!last_usb_present || reload_requested) {
             esp_err_t err = wifi_manager_apply_config(true);
             if (err != ESP_OK) {

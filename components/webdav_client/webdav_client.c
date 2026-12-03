@@ -28,23 +28,200 @@ static const char *TAG = "WebDAVClient";
 #define WEBDAV_TEST_LOCAL_FILE_PATH SD_MOUNT_POINT "/WEBDAV_TEST.TXT"
 #define WEBDAV_TARGET_URL_MAX_LEN 512
 #define WEBDAV_TEST_PAYLOAD_MAX_LEN 320
-#define WEBDAV_FILE_BUFFER_SIZE 32768
+#define WEBDAV_FILE_BUFFER_SIZE 4096
 #define WEBDAV_HTTP_BUFFER_SIZE 4096
 #define WEBDAV_HTTP_BUFFER_SIZE_TX 8192
 #define WEBDAV_HTTP_TIMEOUT_MS 15000
-#define WEBDAV_SD_LOCK_TIMEOUT_MS 1000
+#define WEBDAV_SD_LOCK_TIMEOUT_MS 2000
 #define WEBDAV_SLOW_WRITE_THRESHOLD_MS 250
 #define WEBDAV_AUTO_IDLE_POLL_INTERVAL_MS 15000
 #define WEBDAV_AUTO_BACKLOG_POLL_INTERVAL_MS 1000
 #define WEBDAV_AUTO_BUSY_POLL_INTERVAL_MS 1000
 #define WEBDAV_AUTO_ERROR_POLL_INTERVAL_MS 5000
 #define WEBDAV_AUTO_WAIT_POLL_INTERVAL_MS 2000
+#define WEBDAV_BACKOFF_MAX_ENTRIES 16
+
+typedef struct {
+    bool in_use;
+    char path[64];
+    uint32_t fail_count;
+    TickType_t next_retry_tick;
+    TickType_t last_fail_tick;
+} webdav_backoff_entry_t;
+
+static const uint32_t s_backoff_delays_ms[] = {
+    30000U,
+    60000U,
+    180000U,
+    600000U,
+};
 
 static portMUX_TYPE s_webdav_lock = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_backoff_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_test_running;
 static bool s_auto_request;
 static uint32_t s_config_generation;
 static TaskHandle_t s_auto_task;
+static webdav_backoff_entry_t s_backoff_table[WEBDAV_BACKOFF_MAX_ENTRIES];
+
+static void backoff_clear_all(void)
+{
+    portENTER_CRITICAL(&s_backoff_lock);
+    memset(s_backoff_table, 0, sizeof(s_backoff_table));
+    portEXIT_CRITICAL(&s_backoff_lock);
+}
+
+static void backoff_clear_path(const char *path)
+{
+    if (!path || path[0] == '\0') {
+        return;
+    }
+
+    portENTER_CRITICAL(&s_backoff_lock);
+    for (size_t i = 0; i < WEBDAV_BACKOFF_MAX_ENTRIES; i++) {
+        if (s_backoff_table[i].in_use && strcmp(s_backoff_table[i].path, path) == 0) {
+            memset(&s_backoff_table[i], 0, sizeof(s_backoff_table[i]));
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_backoff_lock);
+}
+
+static void backoff_record_failure(const char *path)
+{
+    if (!path || path[0] == '\0') {
+        return;
+    }
+
+    const TickType_t now = xTaskGetTickCount();
+    const size_t num_delays = sizeof(s_backoff_delays_ms) / sizeof(s_backoff_delays_ms[0]);
+
+    portENTER_CRITICAL(&s_backoff_lock);
+    int match_idx = -1;
+    int free_idx = -1;
+    int evict_idx = 0;
+
+    for (size_t i = 0; i < WEBDAV_BACKOFF_MAX_ENTRIES; i++) {
+        if (!s_backoff_table[i].in_use) {
+            if (free_idx < 0) {
+                free_idx = (int)i;
+            }
+            continue;
+        }
+        if (strcmp(s_backoff_table[i].path, path) == 0) {
+            match_idx = (int)i;
+            break;
+        }
+        if ((int32_t)(s_backoff_table[i].last_fail_tick - s_backoff_table[evict_idx].last_fail_tick) < 0) {
+            evict_idx = (int)i;
+        }
+    }
+
+    int target_idx = match_idx >= 0 ? match_idx : (free_idx >= 0 ? free_idx : evict_idx);
+    webdav_backoff_entry_t *entry = &s_backoff_table[target_idx];
+    if (match_idx < 0) {
+        memset(entry, 0, sizeof(*entry));
+        entry->in_use = true;
+        strlcpy(entry->path, path, sizeof(entry->path));
+    }
+
+    entry->fail_count++;
+    size_t delay_idx = entry->fail_count > num_delays ? (num_delays - 1) : (size_t)(entry->fail_count - 1);
+    uint32_t delay_ms = s_backoff_delays_ms[delay_idx];
+    entry->last_fail_tick = now;
+    entry->next_retry_tick = now + pdMS_TO_TICKS(delay_ms);
+    uint32_t fail_count = entry->fail_count;
+    portEXIT_CRITICAL(&s_backoff_lock);
+
+    ESP_LOGW(TAG, "Scheduled upload backoff for %s: fail_count=%lu delay=%lu ms",
+             path, (unsigned long)fail_count, (unsigned long)delay_ms);
+}
+
+static bool backoff_should_skip_cb(const char *path, void *ctx)
+{
+    (void)ctx;
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+
+    const TickType_t now = xTaskGetTickCount();
+    bool skip = false;
+
+    portENTER_CRITICAL(&s_backoff_lock);
+    for (size_t i = 0; i < WEBDAV_BACKOFF_MAX_ENTRIES; i++) {
+        if (!s_backoff_table[i].in_use) {
+            continue;
+        }
+        if (strcmp(s_backoff_table[i].path, path) == 0) {
+            if ((int32_t)(now - s_backoff_table[i].next_retry_tick) < 0) {
+                skip = true;
+            }
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_backoff_lock);
+
+    return skip;
+}
+
+static bool backoff_has_entries(void)
+{
+    bool has_any = false;
+
+    portENTER_CRITICAL(&s_backoff_lock);
+    for (size_t i = 0; i < WEBDAV_BACKOFF_MAX_ENTRIES; i++) {
+        if (s_backoff_table[i].in_use) {
+            has_any = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_backoff_lock);
+
+    return has_any;
+}
+
+static uint32_t backoff_next_wait_ms(uint32_t fallback_ms)
+{
+    const TickType_t now = xTaskGetTickCount();
+    bool found_active = false;
+    TickType_t min_remaining_ticks = 0;
+
+    portENTER_CRITICAL(&s_backoff_lock);
+    for (size_t i = 0; i < WEBDAV_BACKOFF_MAX_ENTRIES; i++) {
+        if (!s_backoff_table[i].in_use) {
+            continue;
+        }
+        int32_t diff = (int32_t)(s_backoff_table[i].next_retry_tick - now);
+        TickType_t rem = diff > 0 ? (TickType_t)diff : 0;
+        if (!found_active || rem < min_remaining_ticks) {
+            found_active = true;
+            min_remaining_ticks = rem;
+        }
+    }
+    portEXIT_CRITICAL(&s_backoff_lock);
+
+    if (!found_active) {
+        return fallback_ms;
+    }
+
+    uint32_t wait_ms = (uint32_t)min_remaining_ticks * (uint32_t)portTICK_PERIOD_MS;
+    if (wait_ms < 1000U) {
+        wait_ms = 1000U;
+    }
+    if (wait_ms > fallback_ms) {
+        wait_ms = fallback_ms;
+    }
+    return wait_ms;
+}
+
+static void wait_for_auto_upload_event(uint32_t timeout_ms)
+{
+    TickType_t ticks = pdMS_TO_TICKS(timeout_ms);
+    if (timeout_ms > 0 && ticks == 0) {
+        ticks = 1;
+    }
+    (void)ulTaskNotifyTake(pdTRUE, ticks);
+}
 
 static void log_webdav_memory_snapshot(const char *stage)
 {
@@ -501,8 +678,12 @@ static esp_err_t perform_webdav_file_put(const echo_config_t *config,
     esp_http_client_handle_t client = init_webdav_client(config, url, HTTP_METHOD_PUT);
     if (!client) {
         strlcpy(error, "http client init failed", error_size);
-        fclose(file);
-        sd_card_unlock();
+        if (lock_sd_with_timing(WEBDAV_SD_LOCK_TIMEOUT_MS, &sd_lock_wait_us) == ESP_OK) {
+            fclose(file);
+            sd_card_unlock();
+        } else {
+            fclose(file);
+        }
         sd_card_end_session();
         return ESP_FAIL;
     }
@@ -513,7 +694,12 @@ static esp_err_t perform_webdav_file_put(const echo_config_t *config,
     buffer = allocate_upload_buffer();
     if (!buffer) {
         strlcpy(error, "upload buffer alloc failed", error_size);
-        fclose(file);
+        if (lock_sd_with_timing(WEBDAV_SD_LOCK_TIMEOUT_MS, &sd_lock_wait_us) == ESP_OK) {
+            fclose(file);
+            sd_card_unlock();
+        } else {
+            fclose(file);
+        }
         sd_card_end_session();
         esp_http_client_cleanup(client);
         return ESP_ERR_NO_MEM;
@@ -567,6 +753,9 @@ static esp_err_t perform_webdav_file_put(const echo_config_t *config,
             }
 
             bytes_sent += bytes_read;
+            if (file_state_is_recording_active()) {
+                vTaskDelay(1);
+            }
         }
     }
 
@@ -853,6 +1042,11 @@ static void webdav_ready_upload_task(void *arg)
     bool success = false;
     esp_err_t err = ESP_OK;
 
+    bool is_auto_request = false;
+    portENTER_CRITICAL(&s_webdav_lock);
+    is_auto_request = s_auto_request;
+    portEXIT_CRITICAL(&s_webdav_lock);
+
     config_store_get_defaults(&config);
     err = config_store_load(&config);
     if (err != ESP_OK) {
@@ -878,7 +1072,10 @@ static void webdav_ready_upload_task(void *arg)
         return;
     }
 
-    err = file_state_claim_next_ready(ready_path, sizeof(ready_path));
+    err = is_auto_request
+        ? file_state_claim_next_ready_filtered(ready_path, sizeof(ready_path),
+                                               backoff_should_skip_cb, NULL)
+        : file_state_claim_next_ready(ready_path, sizeof(ready_path));
     if (err == ESP_ERR_NOT_FOUND) {
         webdav_client_finish(false, 0, "", "no ready file", "no READY wav available");
         vTaskDelete(NULL);
@@ -896,7 +1093,9 @@ static void webdav_ready_upload_task(void *arg)
     if (err != ESP_OK) {
         snprintf(error, sizeof(error), "invalid WebDAV config");
         file_state_release_upload(ready_path);
+        backoff_record_failure(ready_path);
         webdav_client_finish(false, 0, ready_path, "ready upload failed", error);
+        webdav_client_notify_ready_file();
         vTaskDelete(NULL);
         return;
     }
@@ -909,7 +1108,11 @@ static void webdav_ready_upload_task(void *arg)
     err = ensure_remote_directory_exists(&config, error, sizeof(error));
     if (err != ESP_OK) {
         file_state_release_upload(ready_path);
+        if (webdav_upload_prerequisites_ready(true, NULL, 0)) {
+            backoff_record_failure(ready_path);
+        }
         webdav_client_finish(false, 0, target_url, "ready upload failed", error);
+        webdav_client_notify_ready_file();
         vTaskDelete(NULL);
         return;
     }
@@ -932,6 +1135,7 @@ static void webdav_ready_upload_task(void *arg)
     }
 
     if (success) {
+        backoff_clear_path(ready_path);
         if (file_state_complete_upload_delete(ready_path) == ESP_OK) {
             app_state_update_webdav_delete(ready_path, "deleted local file", NULL);
         } else {
@@ -944,11 +1148,14 @@ static void webdav_ready_upload_task(void *arg)
         webdav_client_finish(true, http_code, target_url, result, NULL);
     } else {
         file_state_release_upload(ready_path);
-        if (strcmp(error, "wifi not connected") == 0 || strcmp(error, "sd not mounted") == 0 ||
-            strcmp(error, "usb not present") == 0) {
+        bool interrupted = (strcmp(error, "wifi not connected") == 0 ||
+                            strcmp(error, "sd not mounted") == 0 ||
+                            strcmp(error, "usb not present") == 0);
+        if (interrupted) {
             app_state_update_webdav_delete(ready_path, "not deleted", "upload interrupted");
             app_state_update_webdav_auto(true, false, true, "upload interrupted", error);
         } else {
+            backoff_record_failure(ready_path);
             app_state_update_webdav_delete(ready_path, "not deleted", "upload failed");
         }
         log_webdav_memory_snapshot("after ready upload failure");
@@ -957,6 +1164,7 @@ static void webdav_ready_upload_task(void *arg)
                              result[0] != '\0' ? result : "ready upload failed", error);
     }
 
+    webdav_client_notify_ready_file();
     vTaskDelete(NULL);
 }
 
@@ -998,6 +1206,8 @@ static void webdav_auto_upload_task(void *arg)
     echo_config_t config;
     char directory_url[WEBDAV_TARGET_URL_MAX_LEN] = {0};
     bool auto_test_pending = false;
+    bool prev_wifi_connected = false;
+    bool prev_usb_present = false;
     uint32_t last_config_generation = 0;
 
     portENTER_CRITICAL(&s_webdav_lock);
@@ -1014,9 +1224,17 @@ static void webdav_auto_upload_task(void *arg)
         if (config_generation != last_config_generation) {
             auto_test_pending = true;
             last_config_generation = config_generation;
+            backoff_clear_all();
         }
 
         app_state_get(&status);
+        if ((!prev_wifi_connected && status.wifi_sta_connected) ||
+            (!prev_usb_present && status.usb_present)) {
+            backoff_clear_all();
+        }
+        prev_wifi_connected = status.wifi_sta_connected;
+        prev_usb_present = status.usb_present;
+
         config_store_get_defaults(&config);
         bool config_valid = config_store_load(&config) == ESP_OK &&
                             build_directory_url(&config, directory_url, sizeof(directory_url)) == ESP_OK;
@@ -1024,7 +1242,7 @@ static void webdav_auto_upload_task(void *arg)
         if (!config_valid) {
             app_state_update_webdav_auto(true, false, false, "waiting for WebDAV config",
                                          "invalid WebDAV config");
-            vTaskDelay(pdMS_TO_TICKS(WEBDAV_AUTO_ERROR_POLL_INTERVAL_MS));
+            wait_for_auto_upload_event(WEBDAV_AUTO_ERROR_POLL_INTERVAL_MS);
             continue;
         }
 
@@ -1032,11 +1250,11 @@ static void webdav_auto_upload_task(void *arg)
             esp_err_t test_err = webdav_client_request_auto_test_upload();
             if (test_err == ESP_OK) {
                 auto_test_pending = false;
-                vTaskDelay(pdMS_TO_TICKS(WEBDAV_AUTO_BUSY_POLL_INTERVAL_MS));
+                wait_for_auto_upload_event(WEBDAV_AUTO_BUSY_POLL_INTERVAL_MS);
                 continue;
             }
             if (test_err == ESP_ERR_INVALID_STATE) {
-                vTaskDelay(pdMS_TO_TICKS(WEBDAV_AUTO_BUSY_POLL_INTERVAL_MS));
+                wait_for_auto_upload_event(WEBDAV_AUTO_BUSY_POLL_INTERVAL_MS);
                 continue;
             }
             auto_test_pending = false;
@@ -1052,32 +1270,39 @@ static void webdav_auto_upload_task(void *arg)
                                       "waiting for SD");
                 app_state_update_webdav_auto(true, false, status.file_ready_count > 0,
                                              reason, NULL);
-                vTaskDelay(pdMS_TO_TICKS(WEBDAV_AUTO_WAIT_POLL_INTERVAL_MS));
+                wait_for_auto_upload_event(WEBDAV_AUTO_WAIT_POLL_INTERVAL_MS);
             } else {
                 app_state_update_webdav_auto(true, false, false, "idle", NULL);
-                vTaskDelay(pdMS_TO_TICKS(next_delay_ms));
+                wait_for_auto_upload_event(next_delay_ms);
             }
+            continue;
+        }
+
+        if (backoff_has_entries() && !file_state_has_ready_filtered(backoff_should_skip_cb, NULL)) {
+            uint32_t wait_ms = backoff_next_wait_ms(WEBDAV_AUTO_IDLE_POLL_INTERVAL_MS);
+            app_state_update_webdav_auto(true, false, true, "waiting retry backoff", NULL);
+            wait_for_auto_upload_event(wait_ms);
             continue;
         }
 
         esp_err_t err = webdav_client_request_ready_upload_internal(true, "queued auto upload");
         if (err == ESP_ERR_INVALID_STATE) {
-            app_state_update_webdav_auto(true, false, status.file_ready_count > 0,
+            app_state_update_webdav_auto(true, true, status.file_ready_count > 0,
                                          "upload busy", NULL);
-            vTaskDelay(pdMS_TO_TICKS(WEBDAV_AUTO_BUSY_POLL_INTERVAL_MS));
+            wait_for_auto_upload_event(WEBDAV_AUTO_BUSY_POLL_INTERVAL_MS);
             continue;
         }
         if (err != ESP_OK) {
             app_state_update_webdav_auto(true, false, status.file_ready_count > 0,
                                          "auto upload failed",
                                          "failed to start upload task");
-            vTaskDelay(pdMS_TO_TICKS(WEBDAV_AUTO_ERROR_POLL_INTERVAL_MS));
+            wait_for_auto_upload_event(WEBDAV_AUTO_ERROR_POLL_INTERVAL_MS);
             continue;
         }
 
         next_delay_ms = status.file_ready_count > 1 ?
             WEBDAV_AUTO_BACKLOG_POLL_INTERVAL_MS : WEBDAV_AUTO_IDLE_POLL_INTERVAL_MS;
-        vTaskDelay(pdMS_TO_TICKS(next_delay_ms));
+        wait_for_auto_upload_event(next_delay_ms);
     }
 }
 
@@ -1087,6 +1312,7 @@ void webdav_client_start(void)
     s_test_running = false;
     s_auto_request = false;
     portEXIT_CRITICAL(&s_webdav_lock);
+    backoff_clear_all();
 
     app_state_update_webdav_test(false, 0, "", "idle", NULL);
     app_state_update_webdav_delete("", "idle", NULL);
@@ -1102,6 +1328,7 @@ void webdav_client_start(void)
         }
     }
 
+    file_state_register_ready_callback(webdav_client_notify_ready_file);
     ESP_LOGI(TAG, "WebDAV client ready");
 }
 
@@ -1156,6 +1383,21 @@ void webdav_client_notify_config_changed(void)
     portENTER_CRITICAL(&s_webdav_lock);
     s_config_generation++;
     portEXIT_CRITICAL(&s_webdav_lock);
+    backoff_clear_all();
+    webdav_client_notify_ready_file();
+}
+
+void webdav_client_notify_ready_file(void)
+{
+    TaskHandle_t task = NULL;
+
+    portENTER_CRITICAL(&s_webdav_lock);
+    task = s_auto_task;
+    portEXIT_CRITICAL(&s_webdav_lock);
+
+    if (task) {
+        xTaskNotifyGive(task);
+    }
 }
 
 esp_err_t webdav_client_request_ready_upload(void)

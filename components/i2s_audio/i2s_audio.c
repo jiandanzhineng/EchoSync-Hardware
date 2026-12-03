@@ -2,10 +2,12 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "app_state.h"
 #include "board_config.h"
@@ -21,6 +23,9 @@
 static const char *TAG = "I2SAudio";
 
 #define AUDIO_SD_LOCK_TIMEOUT_MS 1000
+#define AUDIO_SD_LOCK_MAX_WAIT_MS 8000
+#define AUDIO_SD_LOCK_STOP_WAIT_MS 5000
+#define AUDIO_SD_LOCK_STEP_MS 250
 #define AUDIO_LEVEL_FULL_SCALE 32768U
 #define AUDIO_AVERAGE_EMA_SHIFT 3
 #define AUDIO_PEAK_DECAY_SHIFT 3
@@ -36,6 +41,11 @@ static const char *TAG = "I2SAudio";
 #define AUDIO_CONSUMER_TASK_STACK 8192
 #define AUDIO_CONSUMER_TASK_PRIO 4
 #define AUDIO_CONSUMER_READ_BUF_SIZE 4096
+#define AUDIO_HPF_CUTOFF_HZ 80.0
+#define AUDIO_STARTUP_DISCARD_MS 500U
+#define AUDIO_STARTUP_DISCARD_SAMPLES \
+    ((AUDIO_I2S_SAMPLE_RATE_HZ * AUDIO_STARTUP_DISCARD_MS) / 1000U)
+#define AUDIO_PI 3.14159265358979323846
 
 #if ECHO_FEATURE_I2S_AUDIO
 typedef struct {
@@ -67,6 +77,15 @@ static TickType_t s_last_sound_tick;
 static uint32_t s_agc_gain_q8 = 256;  // AGC gain factor, 256 = 1.0x
 static uint16_t s_agc_chunk_peak;
 static uint16_t s_agc_chunk_count;
+static double s_hpf_b0 = 1.0;
+static double s_hpf_b1;
+static double s_hpf_b2;
+static double s_hpf_a1;
+static double s_hpf_a2;
+static double s_hpf_z1;
+static double s_hpf_z2;
+static bool s_producer_reset_requested;
+static uint32_t s_startup_discard_remaining;
 
 static void log_audio_task_stack_watermark(const char *reason)
 {
@@ -265,10 +284,66 @@ static int16_t *s_adpcm_block_buf;
 static int s_adpcm_buf_count;
 static uint32_t s_adpcm_block_count;
 static uint64_t s_adpcm_total_samples;
+static uint8_t s_adpcm_chunk_buf
+    [((AUDIO_CONSUMER_READ_BUF_SIZE / sizeof(int16_t)) / ADPCM_SAMPLES_PER_BLOCK + 2) *
+     ADPCM_BLOCK_SIZE];
 
-static int16_t inmp441_sample_to_pcm16(int32_t sample, uint32_t gain_q8, bool *clipped)
+static esp_err_t audio_sd_lock_with_retry(uint32_t max_wait_ms)
 {
-    const int32_t pcm = sample >> (AUDIO_I2S_READ_BITS_PER_SAMPLE - AUDIO_WAV_BITS_PER_SAMPLE);
+    const TickType_t start_tick = xTaskGetTickCount();
+    const TickType_t max_wait_ticks = pdMS_TO_TICKS(max_wait_ms);
+
+    for (;;) {
+        if (!app_state_sd_mounted()) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (sd_card_lock(pdMS_TO_TICKS(AUDIO_SD_LOCK_STEP_MS)) == ESP_OK) {
+            return ESP_OK;
+        }
+        if (xTaskGetTickCount() - start_tick >= max_wait_ticks) {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+static void audio_hpf_init_coeffs(uint32_t sample_rate_hz, double cutoff_hz)
+{
+    const double omega = tan(AUDIO_PI * cutoff_hz / (double)sample_rate_hz);
+    const double k = omega * omega;
+    const double sqrt2_omega = 1.4142135623730950488 * omega;
+    const double norm = 1.0 / (1.0 + sqrt2_omega + k);
+
+    s_hpf_b0 = norm;
+    s_hpf_b1 = -2.0 * norm;
+    s_hpf_b2 = norm;
+    s_hpf_a1 = 2.0 * (k - 1.0) * norm;
+    s_hpf_a2 = (1.0 - sqrt2_omega + k) * norm;
+}
+
+static int32_t audio_hpf_process_sample(int32_t raw_pcm)
+{
+    const double x = (double)raw_pcm;
+    const double y = s_hpf_b0 * x + s_hpf_z1;
+    s_hpf_z1 = s_hpf_b1 * x - s_hpf_a1 * y + s_hpf_z2;
+    s_hpf_z2 = s_hpf_b2 * x - s_hpf_a2 * y;
+
+    if (y > (double)INT16_MAX) {
+        return INT16_MAX;
+    }
+    if (y < (double)INT16_MIN) {
+        return INT16_MIN;
+    }
+    return (int32_t)(y >= 0.0 ? (y + 0.5) : (y - 0.5));
+}
+
+static int32_t inmp441_raw_pcm16(int32_t sample)
+{
+    return sample >> (AUDIO_I2S_READ_BITS_PER_SAMPLE - AUDIO_WAV_BITS_PER_SAMPLE);
+}
+
+static int16_t apply_pcm16_gain(int32_t pcm, uint32_t gain_q8, bool *clipped)
+{
     const int64_t scaled = ((int64_t)pcm * gain_q8) / AUDIO_GAIN_Q8_ONE;
 
     if (scaled > INT16_MAX) {
@@ -337,6 +412,10 @@ static esp_err_t sync_open_wav_file_locked(FILE *file, uint32_t block_count)
     esp_err_t err = write_wav_header_adpcm(file, block_count);
     if (err != ESP_OK) {
         return err;
+    }
+
+    if (fsync(fileno(file)) != 0) {
+        return ESP_FAIL;
     }
 
     return fseek(file, current_pos, SEEK_SET) == 0 ? ESP_OK : ESP_FAIL;
@@ -415,7 +494,7 @@ static esp_err_t start_recording(audio_recording_t *recording)
         return err;
     }
 
-    err = sd_card_lock(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS));
+    err = audio_sd_lock_with_retry(3000);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to lock SD card for recording start: %s", esp_err_to_name(err));
         app_state_update_audio_error("SD lock failed");
@@ -452,7 +531,7 @@ static esp_err_t start_recording(audio_recording_t *recording)
         }
 
         if (reclaimed) {
-            err = sd_card_lock(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS));
+            err = audio_sd_lock_with_retry(3000);
             if (err != ESP_OK) {
                 (void)file_state_abort_recording(recording->part_path);
                 sd_card_end_session();
@@ -525,6 +604,13 @@ static esp_err_t start_recording(audio_recording_t *recording)
 
     recording->active = true;
     xStreamBufferReset(s_ring_buf);
+    portENTER_CRITICAL(&s_audio_control_lock);
+    s_clipped_samples = 0;
+    s_peak_level = 0;
+    s_average_level = 0;
+    s_last_sound_tick = 0;
+    s_producer_reset_requested = true;
+    portEXIT_CRITICAL(&s_audio_control_lock);
     s_recording_active = true;
     set_stopped_for_sleep(false);
     recording->started_tick = xTaskGetTickCount();
@@ -553,24 +639,44 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
     vTaskDelay(pdMS_TO_TICKS(20));
 
     esp_err_t disable_err = i2s_channel_disable(s_rx_chan);
+    esp_err_t write_err = ESP_OK;
+    const size_t max_chunk_blocks = sizeof(s_adpcm_chunk_buf) / ADPCM_BLOCK_SIZE;
+    size_t pending_blocks = 0;
 
     while (1) {
         int16_t drain_buf[ADPCM_SAMPLES_PER_BLOCK];
         size_t drained = xStreamBufferReceive(s_ring_buf, drain_buf, sizeof(drain_buf), 0);
-        if (drained == 0) break;
+        if (drained == 0) {
+            break;
+        }
         size_t samples = drained / sizeof(int16_t);
         for (size_t i = 0; i < samples && s_adpcm_block_buf; i++) {
             s_adpcm_block_buf[s_adpcm_buf_count++] = drain_buf[i];
             if (s_adpcm_buf_count >= ADPCM_SAMPLES_PER_BLOCK) {
-                uint8_t adpcm_block[ADPCM_BLOCK_SIZE];
-                adpcm_encode_block(s_adpcm_block_buf, ADPCM_SAMPLES_PER_BLOCK, adpcm_block);
-                if (sd_card_lock(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS)) == ESP_OK) {
-                    fwrite(adpcm_block, 1, ADPCM_BLOCK_SIZE, recording->file);
-                    sd_card_unlock();
-                }
-                s_adpcm_block_count++;
-                s_adpcm_total_samples += ADPCM_SAMPLES_PER_BLOCK;
+                adpcm_encode_block(s_adpcm_block_buf, ADPCM_SAMPLES_PER_BLOCK,
+                                   &s_adpcm_chunk_buf[pending_blocks * ADPCM_BLOCK_SIZE]);
+                pending_blocks++;
                 s_adpcm_buf_count = 0;
+
+                if (pending_blocks >= max_chunk_blocks) {
+                    if (recording->file && write_err == ESP_OK) {
+                        esp_err_t lock_err = audio_sd_lock_with_retry(AUDIO_SD_LOCK_STOP_WAIT_MS);
+                        if (lock_err == ESP_OK) {
+                            size_t expected = pending_blocks * ADPCM_BLOCK_SIZE;
+                            size_t written = fwrite(s_adpcm_chunk_buf, 1, expected, recording->file);
+                            sd_card_unlock();
+                            size_t blocks_written = written / ADPCM_BLOCK_SIZE;
+                            s_adpcm_block_count += (uint32_t)blocks_written;
+                            s_adpcm_total_samples += (uint64_t)blocks_written * ADPCM_SAMPLES_PER_BLOCK;
+                            if (written != expected) {
+                                write_err = ESP_FAIL;
+                            }
+                        } else {
+                            write_err = lock_err;
+                        }
+                    }
+                    pending_blocks = 0;
+                }
             }
         }
     }
@@ -579,35 +685,47 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
         while (s_adpcm_buf_count < ADPCM_SAMPLES_PER_BLOCK) {
             s_adpcm_block_buf[s_adpcm_buf_count++] = 0;
         }
-        uint8_t adpcm_block[ADPCM_BLOCK_SIZE];
-        adpcm_encode_block(s_adpcm_block_buf, ADPCM_SAMPLES_PER_BLOCK, adpcm_block);
-        if (recording->file && sd_card_lock(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS)) == ESP_OK) {
-            fwrite(adpcm_block, 1, ADPCM_BLOCK_SIZE, recording->file);
-            sd_card_unlock();
+        if (pending_blocks < max_chunk_blocks) {
+            adpcm_encode_block(s_adpcm_block_buf, ADPCM_SAMPLES_PER_BLOCK,
+                               &s_adpcm_chunk_buf[pending_blocks * ADPCM_BLOCK_SIZE]);
+            pending_blocks++;
         }
-        s_adpcm_block_count++;
-        s_adpcm_total_samples += ADPCM_SAMPLES_PER_BLOCK;
     }
     s_adpcm_buf_count = 0;
 
     esp_err_t header_err = ESP_OK;
     esp_err_t file_state_err = ESP_OK;
-    const bool clean_stop = disable_err == ESP_OK && (!last_error || last_error[0] == '\0');
 
     if (recording->file) {
-        if (sd_card_lock(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS)) == ESP_OK) {
+        esp_err_t lock_err = audio_sd_lock_with_retry(AUDIO_SD_LOCK_STOP_WAIT_MS);
+        if (lock_err == ESP_OK) {
+            if (pending_blocks > 0 && write_err == ESP_OK) {
+                size_t expected = pending_blocks * ADPCM_BLOCK_SIZE;
+                size_t written = fwrite(s_adpcm_chunk_buf, 1, expected, recording->file);
+                size_t blocks_written = written / ADPCM_BLOCK_SIZE;
+                s_adpcm_block_count += (uint32_t)blocks_written;
+                s_adpcm_total_samples += (uint64_t)blocks_written * ADPCM_SAMPLES_PER_BLOCK;
+                if (written != expected) {
+                    write_err = ESP_FAIL;
+                }
+            }
             header_err = write_wav_header_adpcm(recording->file, s_adpcm_block_count);
-            fclose(recording->file);
+            if (fclose(recording->file) != 0 && header_err == ESP_OK) {
+                header_err = ESP_FAIL;
+            }
             recording->file = NULL;
             sd_card_unlock();
         } else {
-            header_err = ESP_ERR_TIMEOUT;
+            header_err = lock_err;
             fclose(recording->file);
             recording->file = NULL;
         }
     }
 
-    if (clean_stop && header_err == ESP_OK) {
+    const bool clean_stop = disable_err == ESP_OK && write_err == ESP_OK &&
+                            header_err == ESP_OK && (!last_error || last_error[0] == '\0');
+
+    if (clean_stop) {
         file_state_err = file_state_finalize_recording(recording->part_path, recording->ready_path);
         app_state_update_audio_last_file(file_state_err == ESP_OK ? recording->ready_path : recording->part_path);
     } else {
@@ -621,6 +739,9 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
     if (disable_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to disable I2S channel: %s", esp_err_to_name(disable_err));
         app_state_update_audio_stopped(s_adpcm_total_samples * 2, esp_err_to_name(disable_err));
+    } else if (write_err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to flush remaining audio blocks: %s", esp_err_to_name(write_err));
+        app_state_update_audio_stopped(s_adpcm_total_samples * 2, "flush write failed");
     } else if (header_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to finalize WAV header");
         app_state_update_audio_stopped(s_adpcm_total_samples * 2, "finalize failed");
@@ -692,6 +813,23 @@ static void i2s_audio_producer_task(void *arg)
             continue;
         }
 
+        bool do_reset = false;
+        portENTER_CRITICAL(&s_audio_control_lock);
+        if (s_producer_reset_requested) {
+            s_producer_reset_requested = false;
+            do_reset = true;
+        }
+        portEXIT_CRITICAL(&s_audio_control_lock);
+        if (do_reset) {
+            s_hpf_z1 = 0.0;
+            s_hpf_z2 = 0.0;
+            s_startup_discard_remaining = AUDIO_STARTUP_DISCARD_SAMPLES;
+            s_agc_gain_q8 = 256;
+            s_agc_chunk_peak = 0;
+            s_agc_chunk_count = 0;
+            app_state_update_agc_gain(s_agc_gain_q8);
+        }
+
         size_t bytes_read = 0;
         esp_err_t err = i2s_channel_read(s_rx_chan, s_i2s_read_buffer,
                                          sizeof(s_i2s_read_buffer), &bytes_read, 100);
@@ -714,12 +852,21 @@ static void i2s_audio_producer_task(void *arg)
 
         uint32_t chunk_peak_level = 0;
         uint64_t chunk_level_sum = 0;
+        size_t out_samples = 0;
 
         for (size_t i = 0; i < samples_read; i++) {
+            const int32_t raw_pcm = inmp441_raw_pcm16(s_i2s_read_buffer[i]);
+            const int32_t filtered_pcm = audio_hpf_process_sample(raw_pcm);
+            if (s_startup_discard_remaining > 0) {
+                s_startup_discard_remaining--;
+                continue;
+            }
+
             bool clipped = false;
-            s_pcm_write_buffer[i] = inmp441_sample_to_pcm16(s_i2s_read_buffer[i],
-                                                             effective_gain_q8, &clipped);
-            uint32_t level = pcm16_abs_level(s_pcm_write_buffer[i]);
+            const int16_t out_sample = apply_pcm16_gain(filtered_pcm, effective_gain_q8, &clipped);
+            s_pcm_write_buffer[out_samples++] = out_sample;
+
+            uint32_t level = pcm16_abs_level(out_sample);
             if (level > chunk_peak_level) {
                 chunk_peak_level = level;
             }
@@ -731,14 +878,18 @@ static void i2s_audio_producer_task(void *arg)
             }
         }
 
-        uint32_t chunk_average_level = (uint32_t)(chunk_level_sum / samples_read);
+        if (out_samples == 0) {
+            continue;
+        }
+
+        uint32_t chunk_average_level = (uint32_t)(chunk_level_sum / out_samples);
 
         // AGC: track peak over window, then adjust gain smoothly
         if (app_state_agc_enabled()) {
             if (chunk_peak_level > s_agc_chunk_peak) {
                 s_agc_chunk_peak = chunk_peak_level;
             }
-            s_agc_chunk_count += (uint16_t)samples_read;
+            s_agc_chunk_count += (uint16_t)out_samples;
 
             if (s_agc_chunk_count >= AGC_CHUNK_SAMPLES) {
                 if (s_agc_chunk_peak > 0) {
@@ -772,7 +923,7 @@ static void i2s_audio_producer_task(void *arg)
         }
         portEXIT_CRITICAL(&s_audio_control_lock);
 
-        const size_t pcm_bytes = samples_read * sizeof(s_pcm_write_buffer[0]);
+        const size_t pcm_bytes = out_samples * sizeof(s_pcm_write_buffer[0]);
         size_t sent = xStreamBufferSend(s_ring_buf, s_pcm_write_buffer, pcm_bytes,
                                          pdMS_TO_TICKS(1000));
         if (sent != pcm_bytes) {
@@ -803,69 +954,94 @@ static void drain_and_write_chunk(audio_recording_t *recording)
         return;
     }
 
-    // Accumulate PCM into ADPCM block buffer, writing complete blocks to SD
+    // Accumulate PCM into ADPCM block buffer first, then write batch under one SD lock
+    size_t blocks_ready = 0;
+    const size_t max_chunk_blocks = sizeof(s_adpcm_chunk_buf) / ADPCM_BLOCK_SIZE;
     for (size_t i = 0; i < samples_received; i++) {
         s_adpcm_block_buf[s_adpcm_buf_count++] = local_buf[i];
         if (s_adpcm_buf_count < ADPCM_SAMPLES_PER_BLOCK) {
             continue;
         }
 
-        uint8_t adpcm_block[ADPCM_BLOCK_SIZE];
-        adpcm_encode_block(s_adpcm_block_buf, ADPCM_SAMPLES_PER_BLOCK, adpcm_block);
+        if (blocks_ready < max_chunk_blocks) {
+            adpcm_encode_block(s_adpcm_block_buf, ADPCM_SAMPLES_PER_BLOCK,
+                               &s_adpcm_chunk_buf[blocks_ready * ADPCM_BLOCK_SIZE]);
+            blocks_ready++;
+        }
         s_adpcm_buf_count = 0;
-
-        if (sd_card_lock(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS)) != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to lock SD card for audio write");
-            stop_recording(recording, "sd lock failed");
-            return;
-        }
-
-        errno = 0;
-        size_t written = fwrite(adpcm_block, 1, ADPCM_BLOCK_SIZE, recording->file);
-        bool is_enospc = (written != ADPCM_BLOCK_SIZE && errno == ENOSPC);
-
-        if (is_enospc) {
-            sd_card_unlock();
-            char deleted_path[64] = {0};
-            if (file_state_delete_oldest_ready(deleted_path, sizeof(deleted_path)) == ESP_OK) {
-                ESP_LOGW(TAG, "Recovered SD space by deleting oldest ready file %s",
-                         deleted_path[0] ? deleted_path : "<unknown>");
-                if (sd_card_lock(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS)) != ESP_OK) {
-                    stop_recording(recording, "sd relock failed");
-                    return;
-                }
-                clearerr(recording->file);
-                errno = 0;
-                written = fwrite(adpcm_block, 1, ADPCM_BLOCK_SIZE, recording->file);
-            }
-        }
-        sd_card_unlock();
-
-        if (written != ADPCM_BLOCK_SIZE) {
-            ESP_LOGE(TAG, "Failed to write ADPCM block to %s", recording->part_path);
-            stop_recording(recording, "write failed");
-            return;
-        }
-
-        s_adpcm_block_count++;
-        s_adpcm_total_samples += ADPCM_SAMPLES_PER_BLOCK;
     }
 
-    if (should_sync) {
-        if (sd_card_lock(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS)) == ESP_OK) {
-            esp_err_t sync_err = sync_open_wav_file_locked(recording->file,
-                                                            s_adpcm_block_count);
-            sd_card_unlock();
+    bool sync_done = false;
+    if (blocks_ready > 0 || should_sync) {
+        esp_err_t lock_err = audio_sd_lock_with_retry(AUDIO_SD_LOCK_MAX_WAIT_MS);
+        if (lock_err != ESP_OK) {
+            const char *stop_reason = (lock_err == ESP_ERR_INVALID_STATE) ? "sd card removed" : "sd lock failed";
+            ESP_LOGE(TAG, "Failed to lock SD card for audio write: %s", esp_err_to_name(lock_err));
+            stop_recording(recording, stop_reason);
+            return;
+        }
+
+        for (size_t b = 0; b < blocks_ready; b++) {
+            const uint8_t *block_ptr = &s_adpcm_chunk_buf[b * ADPCM_BLOCK_SIZE];
+            long pos_before = ftell(recording->file);
+            errno = 0;
+            size_t written = fwrite(block_ptr, 1, ADPCM_BLOCK_SIZE, recording->file);
+            bool is_enospc = (written != ADPCM_BLOCK_SIZE && errno == ENOSPC);
+
+            if (is_enospc) {
+                if (pos_before >= 0) {
+                    (void)fseek(recording->file, pos_before, SEEK_SET);
+                }
+                sd_card_unlock();
+                char deleted_path[64] = {0};
+                if (file_state_delete_oldest_ready(deleted_path, sizeof(deleted_path)) == ESP_OK) {
+                    ESP_LOGW(TAG, "Recovered SD space by deleting oldest ready file %s",
+                             deleted_path[0] ? deleted_path : "<unknown>");
+                    esp_err_t relock_err = audio_sd_lock_with_retry(AUDIO_SD_LOCK_MAX_WAIT_MS);
+                    if (relock_err != ESP_OK) {
+                        stop_recording(recording, relock_err == ESP_ERR_INVALID_STATE ? "sd card removed" : "sd relock failed");
+                        return;
+                    }
+                    clearerr(recording->file);
+                    if (pos_before >= 0) {
+                        (void)fseek(recording->file, pos_before, SEEK_SET);
+                    }
+                    errno = 0;
+                    written = fwrite(block_ptr, 1, ADPCM_BLOCK_SIZE, recording->file);
+                } else {
+                    ESP_LOGE(TAG, "SD full and no ready file could be reclaimed for %s", recording->part_path);
+                    stop_recording(recording, "write failed");
+                    return;
+                }
+            }
+
+            if (written != ADPCM_BLOCK_SIZE) {
+                sd_card_unlock();
+                ESP_LOGE(TAG, "Failed to write ADPCM block to %s", recording->part_path);
+                stop_recording(recording, "write failed");
+                return;
+            }
+
+            s_adpcm_block_count++;
+            s_adpcm_total_samples += ADPCM_SAMPLES_PER_BLOCK;
+        }
+
+        if (should_sync) {
+            esp_err_t sync_err = sync_open_wav_file_locked(recording->file, s_adpcm_block_count);
             if (sync_err != ESP_OK) {
+                sd_card_unlock();
                 ESP_LOGE(TAG, "Failed to sync WAV file %s", recording->part_path);
                 stop_recording(recording, "sync failed");
                 return;
             }
+            sync_done = true;
         }
+
+        sd_card_unlock();
     }
 
     recording->data_bytes = new_pcm_bytes;
-    if (should_sync) {
+    if (sync_done) {
         recording->last_sync_tick = now;
         app_state_update_audio_sync((uint64_t)recording->last_sync_tick *
                                     (uint64_t)portTICK_PERIOD_MS);
@@ -939,6 +1115,7 @@ void i2s_audio_start(void)
 #if ECHO_FEATURE_I2S_AUDIO
     app_state_update_audio_config(false, AUDIO_I2S_SAMPLE_RATE_HZ, AUDIO_WAV_BITS_PER_SAMPLE,
                                   AUDIO_WAV_CHANNELS, "initializing");
+    audio_hpf_init_coeffs(AUDIO_I2S_SAMPLE_RATE_HZ, AUDIO_HPF_CUTOFF_HZ);
 
     esp_err_t err = configure_i2s();
     if (err != ESP_OK) {

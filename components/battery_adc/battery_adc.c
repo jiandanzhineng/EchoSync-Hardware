@@ -209,19 +209,27 @@ static void update_low_battery_state(bool voltage_valid, int battery_voltage_mv)
     }
 }
 
-static void read_adc_once(void)
+static void read_adc_once(bool *out_voltage_valid, int *out_battery_mv)
 {
     int raw = 0;
     int adc_voltage_mv = 0;
     int battery_voltage_mv = 0;
     bool voltage_valid = false;
 
+    if (out_voltage_valid) {
+        *out_voltage_valid = false;
+    }
+    if (out_battery_mv) {
+        *out_battery_mv = 0;
+    }
+
     gpio_set_level(BATTERY_ADC_POWER_GPIO, 1);
     vTaskDelay(pdMS_TO_TICKS(BATTERY_ADC_POWER_SETTLE_MS));
 
     esp_err_t err = adc_oneshot_read(s_adc_handle, BATTERY_ADC_MEASURE_CHANNEL, &raw);
 
-    // gpio_set_level(BATTERY_ADC_POWER_GPIO, 0);
+    // Always turn off the divider power switch immediately after sampling to prevent leakage.
+    gpio_set_level(BATTERY_ADC_POWER_GPIO, 0);
 
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "ADC read failed: %s", esp_err_to_name(err));
@@ -244,6 +252,29 @@ static void read_adc_once(void)
 
     app_state_update_adc(raw, voltage_valid, adc_voltage_mv, battery_voltage_mv);
     update_low_battery_state(voltage_valid, battery_voltage_mv);
+
+    if (out_voltage_valid) {
+        *out_voltage_valid = voltage_valid;
+    }
+    if (out_battery_mv) {
+        *out_battery_mv = battery_voltage_mv;
+    }
+}
+
+static uint32_t battery_next_sample_interval_ms(bool voltage_valid, int battery_voltage_mv)
+{
+    if (app_state_usb_present()) {
+        return BATTERY_ADC_SAMPLE_INTERVAL_USB_MS;
+    }
+
+    if (app_state_battery_low() ||
+        s_low_battery_sample_count > 0 ||
+        s_recover_battery_sample_count > 0 ||
+        (voltage_valid && battery_voltage_mv < BATTERY_LOW_RECOVER_MV)) {
+        return BATTERY_ADC_SAMPLE_INTERVAL_LOW_MS;
+    }
+
+    return BATTERY_ADC_SAMPLE_INTERVAL_BATTERY_MS;
 }
 
 static void battery_adc_task(void *arg)
@@ -251,8 +282,11 @@ static void battery_adc_task(void *arg)
     (void)arg;
 
     while (1) {
-        read_adc_once();
-        vTaskDelay(pdMS_TO_TICKS(BATTERY_ADC_SAMPLE_INTERVAL_MS));
+        bool voltage_valid = false;
+        int battery_voltage_mv = 0;
+        read_adc_once(&voltage_valid, &battery_voltage_mv);
+        uint32_t interval_ms = battery_next_sample_interval_ms(voltage_valid, battery_voltage_mv);
+        vTaskDelay(pdMS_TO_TICKS(interval_ms));
     }
 }
 #endif

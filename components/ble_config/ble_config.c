@@ -16,6 +16,7 @@
 #include "config_store.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "host/ble_gap.h"
@@ -38,9 +39,10 @@ static const char *TAG = "BLEConfig";
 #if CONFIG_BT_ENABLED && CONFIG_BT_NIMBLE_ENABLED
 
 #define BLE_CONFIG_TASK_INTERVAL_MS 500
+#define BLE_CONFIG_BATTERY_TASK_INTERVAL_MS 2000
 #define BLE_CONFIG_CONTROL_TASK_STACK_SIZE 6144
 #define BLE_CONFIG_STATUS_MAX_LEN 64
-#define BLE_CONFIG_FIXED_DEVICE_NAME "EchoSync"
+#define BLE_CONFIG_DEVICE_NAME_PREFIX "EchoSync"
 #define BLE_CONFIG_DEVICE_NAME_ADV_LEN 20
 #define BLE_CONFIG_DEVICE_NAME_SCAN_RSP_LEN 29
 
@@ -119,7 +121,7 @@ static bool s_connected;
 static bool s_adv_restart_pending;
 static uint8_t s_own_addr_type;
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-static char s_device_name[CONFIG_STORE_DEVICE_NAME_MAX_LEN] = BLE_CONFIG_FIXED_DEVICE_NAME;
+static char s_device_name[CONFIG_STORE_DEVICE_NAME_MAX_LEN] = BLE_CONFIG_DEVICE_NAME_PREFIX;
 static char s_last_error[48];
 static char s_last_status[BLE_CONFIG_STATUS_MAX_LEN] = "waiting for host sync";
 
@@ -194,11 +196,41 @@ static void ble_config_set_last_error(const char *last_error)
     ble_config_publish_state();
 }
 
+static void ble_config_build_device_name(char *out, size_t out_size)
+{
+    if (!out || out_size == 0) {
+        return;
+    }
+
+    uint8_t mac[6] = {0};
+    esp_err_t err = esp_read_mac(mac, ESP_MAC_BT);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to read BT MAC (%s), falling back to WiFi STA MAC",
+                 esp_err_to_name(err));
+        err = esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    }
+
+    if (err == ESP_OK) {
+        snprintf(out, out_size, "%s-%02X%02X",
+                 BLE_CONFIG_DEVICE_NAME_PREFIX, mac[4], mac[5]);
+    } else {
+        ESP_LOGW(TAG, "Failed to read fallback MAC (%s), using 0000 suffix",
+                 esp_err_to_name(err));
+        snprintf(out, out_size, "%s-0000", BLE_CONFIG_DEVICE_NAME_PREFIX);
+    }
+}
+
 static void ble_config_set_device_name(const char *device_name)
 {
-    (void)device_name;
+    char resolved_name[CONFIG_STORE_DEVICE_NAME_MAX_LEN];
+    if (device_name && device_name[0] != '\0') {
+        strlcpy(resolved_name, device_name, sizeof(resolved_name));
+    } else {
+        ble_config_build_device_name(resolved_name, sizeof(resolved_name));
+    }
+
     portENTER_CRITICAL(&s_ble_lock);
-    strlcpy(s_device_name, BLE_CONFIG_FIXED_DEVICE_NAME, sizeof(s_device_name));
+    strlcpy(s_device_name, resolved_name, sizeof(s_device_name));
     portEXIT_CRITICAL(&s_ble_lock);
     ble_config_publish_state();
 }
@@ -418,8 +450,12 @@ static int ble_config_access(uint16_t conn_handle, uint16_t attr_handle,
     switch (ctxt->op) {
     case BLE_GATT_ACCESS_OP_READ_CHR: {
         switch (char_id) {
-        case BLE_CFG_CHAR_DEVICE_NAME:
-            return ble_config_append_text(ctxt->om, BLE_CONFIG_FIXED_DEVICE_NAME);
+        case BLE_CFG_CHAR_DEVICE_NAME: {
+            char device_name[CONFIG_STORE_DEVICE_NAME_MAX_LEN];
+            ble_config_copy_state(NULL, NULL, NULL, NULL,
+                                  device_name, sizeof(device_name), NULL, 0, NULL);
+            return ble_config_append_text(ctxt->om, device_name);
+        }
         case BLE_CFG_CHAR_AUDIO_GAIN:
             snprintf(text, sizeof(text), "%lu", (unsigned long)app_state_audio_gain_q8());
             return ble_config_append_text(ctxt->om, text);
@@ -994,6 +1030,7 @@ static void ble_config_host_task(void *param)
 static void ble_config_control_task(void *arg)
 {
     (void)arg;
+    bool usb_absent_idle_reported = false;
 
     while (1) {
         bool usb_present = app_state_usb_present();
@@ -1007,6 +1044,7 @@ static void ble_config_control_task(void *arg)
                               NULL, 0, NULL, 0, &restart_pending);
 
         if (!ready) {
+            usb_absent_idle_reported = false;
             ble_config_publish_state();
             vTaskDelay(pdMS_TO_TICKS(BLE_CONFIG_TASK_INTERVAL_MS));
             continue;
@@ -1018,18 +1056,32 @@ static void ble_config_control_task(void *arg)
                 if (rc != 0 && rc != BLE_HS_ENOTCONN) {
                     ESP_LOGW(TAG, "Failed to terminate BLE connection: rc=%d", rc);
                 }
+                usb_absent_idle_reported = false;
             }
             if (advertising) {
                 ble_config_stop_advertising();
                 portENTER_CRITICAL(&s_ble_lock);
                 ble_config_set_status_locked("usb absent, ble idle");
                 portEXIT_CRITICAL(&s_ble_lock);
+                usb_absent_idle_reported = false;
             }
-            ble_config_publish_state();
-            vTaskDelay(pdMS_TO_TICKS(BLE_CONFIG_TASK_INTERVAL_MS));
+            if (!connected && !advertising) {
+                if (!usb_absent_idle_reported) {
+                    portENTER_CRITICAL(&s_ble_lock);
+                    ble_config_set_status_locked("usb absent, ble idle");
+                    portEXIT_CRITICAL(&s_ble_lock);
+                    ble_config_publish_state();
+                    usb_absent_idle_reported = true;
+                }
+                vTaskDelay(pdMS_TO_TICKS(BLE_CONFIG_BATTERY_TASK_INTERVAL_MS));
+            } else {
+                ble_config_publish_state();
+                vTaskDelay(pdMS_TO_TICKS(BLE_CONFIG_TASK_INTERVAL_MS));
+            }
             continue;
         }
 
+        usb_absent_idle_reported = false;
         if (!connected && advertising && restart_pending) {
             ble_config_stop_advertising();
             advertising = false;
@@ -1051,13 +1103,9 @@ static void ble_config_control_task(void *arg)
 
 static esp_err_t ble_config_init_stack(void)
 {
-    echo_config_t config;
-    config_store_get_defaults(&config);
-    esp_err_t config_err = config_store_load(&config);
-    if (config_err != ESP_OK) {
-        ESP_LOGW(TAG, "BLE loaded fallback config: %s", esp_err_to_name(config_err));
-    }
-    ble_config_set_device_name(BLE_CONFIG_FIXED_DEVICE_NAME);
+    char resolved_name[CONFIG_STORE_DEVICE_NAME_MAX_LEN];
+    ble_config_build_device_name(resolved_name, sizeof(resolved_name));
+    ble_config_set_device_name(resolved_name);
 
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {
@@ -1073,7 +1121,7 @@ static esp_err_t ble_config_init_stack(void)
     ble_svc_gap_init();
     ble_svc_gatt_init();
 
-    int rc = ble_svc_gap_device_name_set(BLE_CONFIG_FIXED_DEVICE_NAME);
+    int rc = ble_svc_gap_device_name_set(resolved_name);
     if (rc != 0) {
         ESP_LOGE(TAG, "Failed to set BLE device name: rc=%d", rc);
         ble_config_set_last_error("name set failed");
@@ -1104,18 +1152,21 @@ void ble_config_apply_device_name(const char *device_name)
     (void)device_name;
 
 #if CONFIG_BT_ENABLED && CONFIG_BT_NIMBLE_ENABLED
-    int rc = ble_svc_gap_device_name_set(BLE_CONFIG_FIXED_DEVICE_NAME);
+    char resolved_name[CONFIG_STORE_DEVICE_NAME_MAX_LEN];
+    ble_config_build_device_name(resolved_name, sizeof(resolved_name));
+
+    int rc = ble_svc_gap_device_name_set(resolved_name);
     if (rc != 0) {
         ESP_LOGW(TAG, "Failed to apply BLE device name at runtime: rc=%d", rc);
         ble_config_set_last_error("name apply failed");
         return;
     }
 
-    ble_config_set_device_name(BLE_CONFIG_FIXED_DEVICE_NAME);
+    ble_config_set_device_name(resolved_name);
     ble_config_mark_adv_restart_needed();
     portENTER_CRITICAL(&s_ble_lock);
     ble_config_set_error_locked(NULL);
-    ble_config_set_status_locked("device name fixed");
+    ble_config_set_status_locked("device name synced");
     portEXIT_CRITICAL(&s_ble_lock);
     ble_config_publish_state();
 #endif
@@ -1123,6 +1174,9 @@ void ble_config_apply_device_name(const char *device_name)
 
 void ble_config_start(void)
 {
+    char resolved_name[CONFIG_STORE_DEVICE_NAME_MAX_LEN];
+    ble_config_build_device_name(resolved_name, sizeof(resolved_name));
+
     portENTER_CRITICAL(&s_ble_lock);
     s_stack_ready = false;
     s_host_synced = false;
@@ -1130,6 +1184,7 @@ void ble_config_start(void)
     s_connected = false;
     s_adv_restart_pending = false;
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    strlcpy(s_device_name, resolved_name, sizeof(s_device_name));
     ble_config_set_error_locked(NULL);
     ble_config_set_status_locked("initializing");
     portEXIT_CRITICAL(&s_ble_lock);

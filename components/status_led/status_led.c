@@ -12,6 +12,15 @@ static portMUX_TYPE s_led_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_led_enabled = true;
 static bool s_led_started = false;
 
+static void status_led_write(bool on)
+{
+    int level = on ? 1 : 0;
+#if defined(BOARD_LED_ACTIVE_LOW) && BOARD_LED_ACTIVE_LOW
+    level = on ? 0 : 1;
+#endif
+    gpio_set_level(BOARD_BLINK_GPIO, level);
+}
+
 void status_led_set_enabled(bool enabled)
 {
     bool started = false;
@@ -22,7 +31,7 @@ void status_led_set_enabled(bool enabled)
     portEXIT_CRITICAL(&s_led_lock);
 
     if (started && !enabled) {
-        gpio_set_level(BOARD_BLINK_GPIO, 0);
+        status_led_write(false);
     }
 }
 
@@ -40,15 +49,15 @@ bool status_led_is_enabled(void)
 static void status_led_task(void *arg)
 {
     (void)arg;
-    uint8_t led_state = 0;
+    bool led_on = false;
 
     while (1) {
         echo_app_status_t status;
         bool enabled = status_led_is_enabled();
 
         if (!enabled) {
-            gpio_set_level(BOARD_BLINK_GPIO, 0);
-            led_state = 0;
+            status_led_write(false);
+            led_on = false;
             vTaskDelay(pdMS_TO_TICKS(250));
             continue;
         }
@@ -56,8 +65,8 @@ static void status_led_task(void *arg)
         app_state_get(&status);
 
         if (status.battery_low) {
-            gpio_set_level(BOARD_BLINK_GPIO, 1);
-            led_state = 1;
+            status_led_write(true);
+            led_on = true;
             vTaskDelay(pdMS_TO_TICKS(250));
             continue;
         }
@@ -70,8 +79,8 @@ static void status_led_task(void *arg)
                                   (slow_recording ? BOARD_LED_RECORDING_TOGGLE_MS :
                                    BOARD_LED_IDLE_TOGGLE_MS);
 
-        gpio_set_level(BOARD_BLINK_GPIO, led_state);
-        led_state = !led_state;
+        status_led_write(led_on);
+        led_on = !led_on;
         vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
 }
@@ -85,7 +94,7 @@ void status_led_start(void)
     portENTER_CRITICAL(&s_led_lock);
     s_led_started = true;
     portEXIT_CRITICAL(&s_led_lock);
-    gpio_set_level(BOARD_BLINK_GPIO, status_led_is_enabled() ? 1 : 0);
+    status_led_write(status_led_is_enabled());
 
     if (xTaskCreate(status_led_task, "status_led", 1024*3, NULL, 3, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create status LED task");

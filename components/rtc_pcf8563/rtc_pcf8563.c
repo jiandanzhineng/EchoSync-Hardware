@@ -11,8 +11,10 @@
 #include "app_state.h"
 #include "pcf8563.h"
 #include "board_config.h"
+#include "driver/gpio.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -192,9 +194,45 @@ static void scan_i2c_bus(void)
     }
 }
 
+static void recover_i2c_bus(void)
+{
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << RTC_I2C_SDA_GPIO) | (1ULL << RTC_I2C_SCL_GPIO),
+        .mode = GPIO_MODE_INPUT_OUTPUT_OD,
+        .pull_up_en = RTC_I2C_INTERNAL_PULLUPS ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io_conf);
+
+    gpio_set_level(RTC_I2C_SDA_GPIO, 1);
+    gpio_set_level(RTC_I2C_SCL_GPIO, 1);
+    esp_rom_delay_us(5);
+
+    for (int i = 0; i < 9; i++) {
+        gpio_set_level(RTC_I2C_SCL_GPIO, 0);
+        esp_rom_delay_us(5);
+        gpio_set_level(RTC_I2C_SCL_GPIO, 1);
+        esp_rom_delay_us(5);
+    }
+
+    /* Emit an explicit STOP condition so PCF8563 exits any partial transfer */
+    gpio_set_level(RTC_I2C_SDA_GPIO, 0);
+    esp_rom_delay_us(5);
+    gpio_set_level(RTC_I2C_SCL_GPIO, 1);
+    esp_rom_delay_us(5);
+    gpio_set_level(RTC_I2C_SDA_GPIO, 1);
+    esp_rom_delay_us(5);
+
+    gpio_reset_pin(RTC_I2C_SDA_GPIO);
+    gpio_reset_pin(RTC_I2C_SCL_GPIO);
+}
+
 static esp_err_t configure_rtc(void)
 {
     memset(&s_rtc, 0, sizeof(s_rtc));
+
+    recover_i2c_bus();
 
     ESP_ERROR_CHECK(i2cdev_init());
     ESP_ERROR_CHECK(pcf8563_init_desc(&s_rtc, RTC_I2C_PORT, RTC_I2C_SDA_GPIO, RTC_I2C_SCL_GPIO));
@@ -204,6 +242,10 @@ static esp_err_t configure_rtc(void)
     s_rtc.cfg.master.clk_speed = RTC_I2C_FREQ_HZ;
 
     esp_err_t err = i2c_dev_check_present(&s_rtc);
+    if (err != ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        err = i2c_dev_check_present(&s_rtc);
+    }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "PCF8563 not found at 0x%02x: %s",
                  PCF8563_I2C_ADDR, esp_err_to_name(err));
@@ -355,6 +397,7 @@ static void rtc_task(void *arg)
 
         if (rtc_has_valid_time) {
             ESP_LOGI(TAG, "RTC has valid backup time, skipping compile-time overwrite");
+            s_time_source = ECHO_TIME_SOURCE_RTC;
             app_state_update_rtc(true, &existing_time, true,
                                  ECHO_TIME_SOURCE_RTC, NULL);
         } else {
