@@ -574,9 +574,21 @@ static void wifi_manager_start_sntp_task(void)
 // Only this task starts or stops Wi-Fi. The recorder waits for its acknowledgement.
 static atomic_bool s_upload_allowed;
 static atomic_bool s_quiet;
+static _Atomic(TickType_t) s_last_progress;
+
+void wifi_manager_note_transfer_progress(void)
+{
+    atomic_store(&s_last_progress, xTaskGetTickCount());
+}
+
+bool wifi_manager_upload_timed_out(void)
+{
+    return xTaskGetTickCount() - atomic_load(&s_last_progress) >= pdMS_TO_TICKS(45000);
+}
 
 void wifi_manager_allow_upload(bool allow)
 {
+    if (allow) wifi_manager_note_transfer_progress();
     atomic_store(&s_upload_allowed, allow);
 }
 

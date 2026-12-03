@@ -65,7 +65,6 @@ typedef struct {
 } audio_recording_t;
 
 static uint32_t s_pcm_rate = AUDIO_I2S_SAMPLE_RATE_HZ;
-static TickType_t s_upload_started;
 static bool s_upload_window;
 static i2s_chan_handle_t s_rx_chan;
 static int32_t s_i2s_read_buffer[AUDIO_READ_FRAME_COUNT];
@@ -647,7 +646,6 @@ static void maybe_rotate_recording(audio_recording_t *recording)
     log_audio_task_stack_watermark("rotate request");
     stop_recording(recording, "");
     if (app_state_usb_present() && !should_stop_for_sleep()) {
-        s_upload_started = xTaskGetTickCount();
         s_upload_window = true;
         wifi_manager_allow_upload(true);
         ESP_LOGI(TAG, "PCM paused for upload: %s", recording->ready_path);
@@ -825,7 +823,7 @@ static void i2s_audio_task(void *arg)
             bool done = strcmp(upload_status.webdav_last_delete_target, recording.ready_path) == 0 &&
                         strcmp(upload_status.webdav_last_delete_result, "deleted local file") == 0;
             if (!done && app_state_usb_present() &&
-                xTaskGetTickCount() - s_upload_started < pdMS_TO_TICKS(45000)) {
+                !wifi_manager_upload_timed_out()) {
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
