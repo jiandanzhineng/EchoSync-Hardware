@@ -22,9 +22,6 @@ static const char *TAG = "FileState";
 #define FILE_STATE_SCAN_INTERVAL_MS 5000
 #define FILE_STATE_SD_LOCK_TIMEOUT_MS 2000
 #define FILE_STATE_PATH_MAX_LEN 64
-#define FILE_STATE_ADPCM_HEADER_SIZE 60U
-#define FILE_STATE_ADPCM_BLOCK_SIZE 256U
-#define FILE_STATE_ADPCM_SAMPLES_PER_BLOCK 505U
 
 #if !defined(CONFIG_FATFS_LFN_HEAP) && !defined(CONFIG_FATFS_LFN_STACK)
 #error "EchoSync recording filenames require FatFs long filename support."
@@ -127,12 +124,6 @@ static void build_path(const char *stem, const char *extension, char *out, size_
     snprintf(out, out_size, "%s/%s%s", SD_MOUNT_POINT, stem, extension);
 }
 
-static void write_le16(uint8_t *dst, uint16_t value)
-{
-    dst[0] = value & 0xff;
-    dst[1] = (value >> 8) & 0xff;
-}
-
 static void write_le32(uint8_t *dst, uint32_t value)
 {
     dst[0] = value & 0xff;
@@ -186,144 +177,64 @@ static esp_err_t build_ready_path_from_part(const char *part_path, char *ready_p
     return ESP_OK;
 }
 
-static esp_err_t write_adpcm_wav_header_file(FILE *file, uint32_t block_count)
-{
-    const uint32_t data_size = block_count * FILE_STATE_ADPCM_BLOCK_SIZE;
-    const uint32_t riff_size = 52U + data_size;
-    const uint32_t total_samples = block_count * FILE_STATE_ADPCM_SAMPLES_PER_BLOCK;
-    const uint32_t byte_rate =
-        (uint32_t)((uint64_t)AUDIO_I2S_SAMPLE_RATE_HZ * FILE_STATE_ADPCM_BLOCK_SIZE /
-                   FILE_STATE_ADPCM_SAMPLES_PER_BLOCK);
-
-    uint8_t header[FILE_STATE_ADPCM_HEADER_SIZE] = {0};
-    int pos = 0;
-
-    memcpy(&header[pos], "RIFF", 4); pos += 4;
-    write_le32(&header[pos], riff_size); pos += 4;
-    memcpy(&header[pos], "WAVE", 4); pos += 4;
-
-    memcpy(&header[pos], "fmt ", 4); pos += 4;
-    write_le32(&header[pos], 20); pos += 4;
-    write_le16(&header[pos], 0x11); pos += 2;
-    write_le16(&header[pos], AUDIO_WAV_CHANNELS); pos += 2;
-    write_le32(&header[pos], AUDIO_I2S_SAMPLE_RATE_HZ); pos += 4;
-    write_le32(&header[pos], byte_rate); pos += 4;
-    write_le16(&header[pos], FILE_STATE_ADPCM_BLOCK_SIZE); pos += 2;
-    write_le16(&header[pos], 4); pos += 2;
-    write_le16(&header[pos], 2); pos += 2;
-    write_le16(&header[pos], FILE_STATE_ADPCM_SAMPLES_PER_BLOCK); pos += 2;
-
-    memcpy(&header[pos], "fact", 4); pos += 4;
-    write_le32(&header[pos], 4); pos += 4;
-    write_le32(&header[pos], total_samples); pos += 4;
-
-    memcpy(&header[pos], "data", 4); pos += 4;
-    write_le32(&header[pos], data_size); pos += 4;
-
-    if (fseek(file, 0, SEEK_SET) != 0) {
-        return ESP_FAIL;
-    }
-    if (fwrite(header, 1, sizeof(header), file) != sizeof(header)) {
-        return ESP_FAIL;
-    }
-
-    return fflush(file) == 0 ? ESP_OK : ESP_FAIL;
-}
-
+// Repair only length fields. Existing recordings carry their own codec and clock.
 static esp_err_t recover_partial_file_locked(const char *part_path, bool *recovered, bool *removed)
 {
-    struct stat st = {0};
+    struct stat st;
     char ready_path[FILE_STATE_PATH_MAX_LEN];
-
-    if (recovered) {
-        *recovered = false;
-    }
-    if (removed) {
-        *removed = false;
-    }
-    if (!part_path) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (stat(part_path, &st) != 0) {
-        ESP_LOGW(TAG, "Failed to stat partial file %s: errno=%d", part_path, errno);
+    if (recovered) *recovered = false;
+    if (removed) *removed = false;
+    if (!part_path || stat(part_path, &st) != 0 ||
+        build_ready_path_from_part(part_path, ready_path, sizeof(ready_path)) != ESP_OK ||
+        path_exists_locked(ready_path)) {
         return ESP_FAIL;
     }
-    if (st.st_size <= (off_t)FILE_STATE_ADPCM_HEADER_SIZE) {
-        if (remove(part_path) != 0) {
-            ESP_LOGW(TAG, "Failed to remove tiny partial file %s: errno=%d", part_path, errno);
-            return ESP_FAIL;
-        }
-        if (removed) {
-            *removed = true;
-        }
-        ESP_LOGI(TAG, "Removed tiny partial file %s (size=%ld)", part_path, (long)st.st_size);
+    if (st.st_size == 0) {
+        if (remove(part_path) != 0) return ESP_FAIL;
+        if (removed) *removed = true;
         return ESP_OK;
     }
-
-    const uint64_t payload_bytes = (uint64_t)st.st_size - FILE_STATE_ADPCM_HEADER_SIZE;
-    uint64_t block_count_64 = payload_bytes / FILE_STATE_ADPCM_BLOCK_SIZE;
-    if (block_count_64 == 0) {
-        if (remove(part_path) != 0) {
-            ESP_LOGW(TAG, "Failed to remove incomplete partial file %s: errno=%d", part_path, errno);
-            return ESP_FAIL;
-        }
-        if (removed) {
-            *removed = true;
-        }
-        ESP_LOGI(TAG, "Removed zero-block partial file %s (size=%ld)", part_path, (long)st.st_size);
-        return ESP_OK;
-    }
-
-    const uint64_t max_blocks = (uint64_t)(UINT32_MAX - 52U) / FILE_STATE_ADPCM_BLOCK_SIZE;
-    if (block_count_64 > max_blocks) {
-        block_count_64 = max_blocks;
-    }
-    const uint32_t block_count = (uint32_t)block_count_64;
-    const uint64_t aligned_size =
-        FILE_STATE_ADPCM_HEADER_SIZE + (uint64_t)block_count * FILE_STATE_ADPCM_BLOCK_SIZE;
-
-    if (build_ready_path_from_part(part_path, ready_path, sizeof(ready_path)) != ESP_OK) {
-        return ESP_FAIL;
-    }
-    if (path_exists_locked(ready_path)) {
-        ESP_LOGW(TAG, "Cannot recover %s because %s already exists", part_path, ready_path);
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    if ((uint64_t)st.st_size != aligned_size) {
-        if (truncate(part_path, (off_t)aligned_size) != 0) {
-            ESP_LOGW(TAG, "Failed to truncate partial file %s from %ld to %lu: errno=%d",
-                     part_path, (long)st.st_size, (unsigned long)aligned_size, errno);
-            return ESP_FAIL;
-        }
-    }
-
     FILE *file = fopen(part_path, "r+b");
-    if (!file) {
-        ESP_LOGW(TAG, "Failed to reopen partial file %s: errno=%d", part_path, errno);
+    if (!file) return ESP_FAIL;
+
+    uint8_t header[60];
+    size_t got = fread(header, 1, sizeof(header), file);
+    bool wave = got >= 44 && memcmp(header, "RIFF", 4) == 0 &&
+                memcmp(header + 8, "WAVEfmt ", 8) == 0 && header[22] == 1 && header[23] == 0;
+    bool ima = wave && got == 60 && header[20] == 0x11 && header[21] == 0 &&
+               header[32] == 0 && header[33] == 1 && header[34] == 4 &&
+               header[38] == 0xf9 && header[39] == 1 &&
+               memcmp(header + 40, "fact", 4) == 0 && memcmp(header + 52, "data", 4) == 0;
+    bool pcm = wave && header[20] == 1 && header[21] == 0 && header[32] == 2 &&
+               header[33] == 0 && header[34] == 16 && memcmp(header + 36, "data", 4) == 0;
+    if (!ima && !pcm) {
+        fclose(file);
+        ESP_LOGW(TAG, "Unrecognized partial WAV header in %s", part_path);
         return ESP_FAIL;
     }
-
-    esp_err_t err = write_adpcm_wav_header_file(file, block_count);
-    if (fclose(file) != 0 && err == ESP_OK) {
-        err = ESP_FAIL;
+    const uint32_t header_size = ima ? 60 : 44;
+    const uint32_t block_size = ima ? 256 : 2;
+    uint64_t blocks = ((uint64_t)st.st_size - header_size) / block_size;
+    if (blocks == 0) {
+        fclose(file);
+        if (remove(part_path) != 0) return ESP_FAIL;
+        if (removed) *removed = true;
+        return ESP_OK;
     }
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to repair ADPCM WAV header for %s", part_path);
-        return err;
-    }
-    if (rename(part_path, ready_path) != 0) {
-        ESP_LOGW(TAG, "Failed to rename recovered file %s to %s: errno=%d",
-                 part_path, ready_path, errno);
+    if (blocks > (UINT32_MAX - header_size) / block_size || (ima && blocks > UINT32_MAX / 505U)) {
+        fclose(file);
         return ESP_FAIL;
     }
-
-    if (recovered) {
-        *recovered = true;
-    }
-    ESP_LOGI(TAG, "Recovered ADPCM partial %s -> %s (blocks=%lu, orig=%ld, aligned=%lu)",
-             part_path, ready_path, (unsigned long)block_count,
-             (long)st.st_size, (unsigned long)aligned_size);
+    uint32_t data_bytes = (uint32_t)blocks * block_size;
+    write_le32(header + 4, header_size - 8 + data_bytes);
+    write_le32(header + header_size - 4, data_bytes);
+    if (ima) write_le32(header + 48, (uint32_t)blocks * 505U);
+    bool ok = fseek(file, 0, SEEK_SET) == 0 && fwrite(header, 1, header_size, file) == header_size;
+    if (fclose(file) != 0 || !ok) return ESP_FAIL;
+    off_t aligned = (off_t)(header_size + data_bytes);
+    if (st.st_size != aligned && truncate(part_path, aligned) != 0) return ESP_FAIL;
+    if (rename(part_path, ready_path) != 0) return ESP_FAIL;
+    if (recovered) *recovered = true;
     return ESP_OK;
 }
 

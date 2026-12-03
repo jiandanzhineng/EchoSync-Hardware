@@ -153,7 +153,7 @@ static void write_le32(uint8_t *dst, uint32_t value)
     dst[3] = (value >> 24) & 0xff;
 }
 
-#define AGC_CHUNK_SAMPLES   250   // ~31ms at 8kHz — update interval
+#define AGC_CHUNK_SAMPLES   (AUDIO_I2S_SAMPLE_RATE_HZ / 32U)  // one 31.25 ms window
 #define AGC_GAIN_MIN_Q8     64    // 0.25x floor
 #define AGC_GAIN_MAX_Q8     1024  // 4.0x ceiling
 #define AGC_SMOOTH_Q8       224   // retain 7/8 of old gain per step → slow smooth change
@@ -335,6 +335,14 @@ static int32_t audio_hpf_process_sample(int32_t raw_pcm)
         return INT16_MIN;
     }
     return (int32_t)(y >= 0.0 ? (y + 0.5) : (y - 0.5));
+}
+
+// Half-depth low shelf for voice. At 16 kHz the one-pole corner is ~340 Hz.
+static int32_t voice_shelf(int32_t pcm)
+{
+    static int32_t low_q8;
+    low_q8 += (pcm * 256 - low_q8) / 8;
+    return pcm - low_q8 / 512;
 }
 
 static int32_t inmp441_raw_pcm16(int32_t sample)
@@ -856,7 +864,7 @@ static void i2s_audio_producer_task(void *arg)
 
         for (size_t i = 0; i < samples_read; i++) {
             const int32_t raw_pcm = inmp441_raw_pcm16(s_i2s_read_buffer[i]);
-            const int32_t filtered_pcm = audio_hpf_process_sample(raw_pcm);
+            const int32_t filtered_pcm = voice_shelf(audio_hpf_process_sample(raw_pcm));
             if (s_startup_discard_remaining > 0) {
                 s_startup_discard_remaining--;
                 continue;
