@@ -134,7 +134,7 @@ static void write_le32(uint8_t *dst, uint32_t value)
     dst[3] = (value >> 24) & 0xff;
 }
 
-#define AGC_CHUNK_SAMPLES   250   // ~31ms at 8kHz — update interval
+#define AGC_CHUNK_SAMPLES   (AUDIO_I2S_SAMPLE_RATE_HZ / 32U)  // one 31.25 ms window
 #define AGC_GAIN_MIN_Q8     64    // 0.25x floor
 #define AGC_GAIN_MAX_Q8     1024  // 4.0x ceiling
 #define AGC_SMOOTH_Q8       224   // retain 7/8 of old gain per step → slow smooth change
@@ -266,9 +266,17 @@ static int s_adpcm_buf_count;
 static uint32_t s_adpcm_block_count;
 static uint64_t s_adpcm_total_samples;
 
+// Half-depth low shelf for voice. At 16 kHz the one-pole corner is ~340 Hz.
+static int32_t voice_shelf(int32_t pcm)
+{
+    static int32_t low_q8;
+    low_q8 += (pcm * 256 - low_q8) / 8;
+    return pcm - low_q8 / 512;
+}
+
 static int16_t inmp441_sample_to_pcm16(int32_t sample, uint32_t gain_q8, bool *clipped)
 {
-    const int32_t pcm = sample >> (AUDIO_I2S_READ_BITS_PER_SAMPLE - AUDIO_WAV_BITS_PER_SAMPLE);
+    const int32_t pcm = voice_shelf(sample >> (AUDIO_I2S_READ_BITS_PER_SAMPLE - AUDIO_WAV_BITS_PER_SAMPLE));
     const int64_t scaled = ((int64_t)pcm * gain_q8) / AUDIO_GAIN_Q8_ONE;
 
     if (scaled > INT16_MAX) {

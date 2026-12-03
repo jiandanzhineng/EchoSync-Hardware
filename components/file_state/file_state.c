@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "app_state.h"
 #include "board_config.h"
@@ -109,12 +110,6 @@ static void build_path(const char *stem, const char *extension, char *out, size_
     snprintf(out, out_size, "%s/%s%s", SD_MOUNT_POINT, stem, extension);
 }
 
-static void write_le16(uint8_t *dst, uint16_t value)
-{
-    dst[0] = value & 0xff;
-    dst[1] = (value >> 8) & 0xff;
-}
-
 static void write_le32(uint8_t *dst, uint32_t value)
 {
     dst[0] = value & 0xff;
@@ -168,97 +163,64 @@ static esp_err_t build_ready_path_from_part(const char *part_path, char *ready_p
     return ESP_OK;
 }
 
-static esp_err_t write_wav_header_file(FILE *file, uint64_t data_bytes)
-{
-    uint8_t header[44] = {0};
-    const uint32_t data_size = data_bytes > UINT32_MAX ? UINT32_MAX : (uint32_t)data_bytes;
-    const uint32_t byte_rate =
-        AUDIO_I2S_SAMPLE_RATE_HZ * AUDIO_WAV_CHANNELS * AUDIO_WAV_BITS_PER_SAMPLE / 8;
-    const uint16_t block_align = AUDIO_WAV_CHANNELS * AUDIO_WAV_BITS_PER_SAMPLE / 8;
-
-    memcpy(&header[0], "RIFF", 4);
-    write_le32(&header[4], 36 + data_size);
-    memcpy(&header[8], "WAVE", 4);
-    memcpy(&header[12], "fmt ", 4);
-    write_le32(&header[16], 16);
-    write_le16(&header[20], 1);
-    write_le16(&header[22], AUDIO_WAV_CHANNELS);
-    write_le32(&header[24], AUDIO_I2S_SAMPLE_RATE_HZ);
-    write_le32(&header[28], byte_rate);
-    write_le16(&header[32], block_align);
-    write_le16(&header[34], AUDIO_WAV_BITS_PER_SAMPLE);
-    memcpy(&header[36], "data", 4);
-    write_le32(&header[40], data_size);
-
-    if (fseek(file, 0, SEEK_SET) != 0) {
-        return ESP_FAIL;
-    }
-    if (fwrite(header, 1, sizeof(header), file) != sizeof(header)) {
-        return ESP_FAIL;
-    }
-
-    return fflush(file) == 0 ? ESP_OK : ESP_FAIL;
-}
-
+// Repair only length fields. Existing recordings carry their own codec and clock.
 static esp_err_t recover_partial_file_locked(const char *part_path, bool *recovered, bool *removed)
 {
-    struct stat st = {0};
+    struct stat st;
     char ready_path[FILE_STATE_PATH_MAX_LEN];
-
-    if (recovered) {
-        *recovered = false;
-    }
-    if (removed) {
-        *removed = false;
-    }
-    if (!part_path) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (stat(part_path, &st) != 0) {
-        ESP_LOGW(TAG, "Failed to stat partial file %s: errno=%d", part_path, errno);
+    if (recovered) *recovered = false;
+    if (removed) *removed = false;
+    if (!part_path || stat(part_path, &st) != 0 ||
+        build_ready_path_from_part(part_path, ready_path, sizeof(ready_path)) != ESP_OK ||
+        path_exists_locked(ready_path)) {
         return ESP_FAIL;
     }
-    if (st.st_size <= 44) {
-        if (remove(part_path) != 0) {
-            ESP_LOGW(TAG, "Failed to remove tiny partial file %s: errno=%d", part_path, errno);
-            return ESP_FAIL;
-        }
-        if (removed) {
-            *removed = true;
-        }
-        ESP_LOGI(TAG, "Removed tiny partial file %s", part_path);
+    if (st.st_size == 0) {
+        if (remove(part_path) != 0) return ESP_FAIL;
+        if (removed) *removed = true;
         return ESP_OK;
     }
-    if (build_ready_path_from_part(part_path, ready_path, sizeof(ready_path)) != ESP_OK) {
-        return ESP_FAIL;
-    }
-    if (path_exists_locked(ready_path)) {
-        ESP_LOGW(TAG, "Cannot recover %s because %s already exists", part_path, ready_path);
-        return ESP_ERR_INVALID_STATE;
-    }
-
     FILE *file = fopen(part_path, "r+b");
-    if (!file) {
-        ESP_LOGW(TAG, "Failed to reopen partial file %s: errno=%d", part_path, errno);
+    if (!file) return ESP_FAIL;
+
+    uint8_t header[60];
+    size_t got = fread(header, 1, sizeof(header), file);
+    bool wave = got >= 44 && memcmp(header, "RIFF", 4) == 0 &&
+                memcmp(header + 8, "WAVEfmt ", 8) == 0 && header[22] == 1 && header[23] == 0;
+    bool ima = wave && got == 60 && header[20] == 0x11 && header[21] == 0 &&
+               header[32] == 0 && header[33] == 1 && header[34] == 4 &&
+               header[38] == 0xf9 && header[39] == 1 &&
+               memcmp(header + 40, "fact", 4) == 0 && memcmp(header + 52, "data", 4) == 0;
+    bool pcm = wave && header[20] == 1 && header[21] == 0 && header[32] == 2 &&
+               header[33] == 0 && header[34] == 16 && memcmp(header + 36, "data", 4) == 0;
+    if (!ima && !pcm) {
+        fclose(file);
+        ESP_LOGW(TAG, "Unrecognized partial WAV header in %s", part_path);
         return ESP_FAIL;
     }
-
-    esp_err_t err = write_wav_header_file(file, (uint64_t)st.st_size - 44U);
-    fclose(file);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to repair WAV header for %s", part_path);
-        return err;
+    const uint32_t header_size = ima ? 60 : 44;
+    const uint32_t block_size = ima ? 256 : 2;
+    uint64_t blocks = ((uint64_t)st.st_size - header_size) / block_size;
+    if (blocks == 0) {
+        fclose(file);
+        if (remove(part_path) != 0) return ESP_FAIL;
+        if (removed) *removed = true;
+        return ESP_OK;
     }
-    if (rename(part_path, ready_path) != 0) {
-        ESP_LOGW(TAG, "Failed to rename recovered file %s to %s: errno=%d",
-                 part_path, ready_path, errno);
+    if (blocks > (UINT32_MAX - header_size) / block_size || (ima && blocks > UINT32_MAX / 505U)) {
+        fclose(file);
         return ESP_FAIL;
     }
-
-    if (recovered) {
-        *recovered = true;
-    }
-    ESP_LOGI(TAG, "Recovered partial recording %s -> %s", part_path, ready_path);
+    uint32_t data_bytes = (uint32_t)blocks * block_size;
+    write_le32(header + 4, header_size - 8 + data_bytes);
+    write_le32(header + header_size - 4, data_bytes);
+    if (ima) write_le32(header + 48, (uint32_t)blocks * 505U);
+    bool ok = fseek(file, 0, SEEK_SET) == 0 && fwrite(header, 1, header_size, file) == header_size;
+    if (fclose(file) != 0 || !ok) return ESP_FAIL;
+    off_t aligned = (off_t)(header_size + data_bytes);
+    if (st.st_size != aligned && truncate(part_path, aligned) != 0) return ESP_FAIL;
+    if (rename(part_path, ready_path) != 0) return ESP_FAIL;
+    if (recovered) *recovered = true;
     return ESP_OK;
 }
 
