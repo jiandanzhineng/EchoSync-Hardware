@@ -1,0 +1,1 @@
+WebRTC VAD C sources from `wiseman/py-webrtcvad` version 2.0.10, commit `bb429dac1a686807c69b916f03dd843fa10b0927`. The WebRTC license is included in LICENSE. The ESP32-S3 port selects the generic little-endian 32-bit code path in `webrtc/typedefs.h`.

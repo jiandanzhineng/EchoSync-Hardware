@@ -61,6 +61,7 @@ typedef enum {
     BLE_CFG_CHAR_STATUS,
     BLE_CFG_CHAR_DEVICE_IP,
     BLE_CFG_CHAR_PCM_PROFILE,
+    BLE_CFG_CHAR_VOICE_ONLY,
 } ble_cfg_char_id_t;
 
 static const ble_uuid128_t s_ble_cfg_service_uuid =
@@ -108,6 +109,9 @@ static const ble_uuid128_t s_ble_cfg_webdav_password_uuid =
 static const ble_uuid128_t s_ble_cfg_webdav_upload_dir_uuid =
     BLE_UUID128_INIT(0x10, 0xae, 0x55, 0x7f, 0xf4, 0x42, 0x88, 0x91,
                      0x60, 0x4a, 0x31, 0x8a, 0x0c, 0x00, 0xcd, 0x10);
+static const ble_uuid128_t s_voice_only_uuid =
+    BLE_UUID128_INIT(0x10, 0xae, 0x55, 0x7f, 0xf4, 0x42, 0x88, 0x91,
+                     0x60, 0x4a, 0x31, 0x8a, 0x11, 0x00, 0xcd, 0x10);
 static const ble_uuid128_t s_pcm_profile_uuid =
     BLE_UUID128_INIT(0x10, 0xae, 0x55, 0x7f, 0xf4, 0x42, 0x88, 0x91,
                      0x60, 0x4a, 0x31, 0x8a, 0x10, 0x00, 0xcd, 0x10);
@@ -481,6 +485,8 @@ static int ble_config_access(uint16_t conn_handle, uint16_t attr_handle,
             config_store_load(&config);
             return ble_config_append_text(ctxt->om, config.upload_dir);
         }
+        case BLE_CFG_CHAR_VOICE_ONLY:
+            return ble_config_append_text(ctxt->om, config_store_voice_only() ? "1" : "0");
         case BLE_CFG_CHAR_PCM_PROFILE:
             snprintf(text, sizeof(text), "%u", config_store_pcm_profile());
             return ble_config_append_text(ctxt->om, text);
@@ -550,6 +556,10 @@ static int ble_config_access(uint16_t conn_handle, uint16_t attr_handle,
         case BLE_CFG_CHAR_DEVICE_NAME:
             return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
 
+        case BLE_CFG_CHAR_VOICE_ONLY:
+            rc = ble_config_read_text(ctxt->om, text, sizeof(text));
+            if (rc || (text[0] != '0' && text[0] != '1') || text[1]) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            return config_store_set_voice_only(text[0] == '1') == ESP_OK ? 0 : BLE_ATT_ERR_UNLIKELY;
         case BLE_CFG_CHAR_PCM_PROFILE:
             rc = ble_config_read_text(ctxt->om, text, sizeof(text));
             if (rc || text[0] < '1' || text[0] > '4' || text[1] != 0) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
@@ -940,6 +950,12 @@ static const struct ble_gatt_svc_def s_ble_cfg_svcs[] = {
                 .access_cb = ble_config_access,
                 .arg = (void *)(intptr_t)BLE_CFG_CHAR_STATUS,
                 .flags = BLE_GATT_CHR_F_READ,
+            },
+            {
+                .uuid = &s_voice_only_uuid.u,
+                .access_cb = ble_config_access,
+                .arg = (void *)(intptr_t)BLE_CFG_CHAR_VOICE_ONLY,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
             },
             {
                 .uuid = &s_pcm_profile_uuid.u,

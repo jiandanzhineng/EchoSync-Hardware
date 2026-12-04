@@ -1,6 +1,7 @@
 #include "config_store.h"
 
 #include <ctype.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #include "board_config.h"
@@ -284,6 +285,8 @@ static esp_err_t config_store_set_string_key(const char *key, const char *value,
     return err;
 }
 
+static atomic_bool s_voice_only;
+
 esp_err_t config_store_init(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -294,6 +297,12 @@ esp_err_t config_store_init(void)
     }
 
     if (err == ESP_OK) {
+        nvs_handle_t handle;
+        uint8_t value = 0;
+        if (nvs_open(CONFIG_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+            if (nvs_get_u8(handle, "voice_only", &value) == ESP_OK) atomic_store(&s_voice_only, value == 1);
+            nvs_close(handle);
+        }
         ESP_LOGI(TAG, "NVS initialized");
     }
 
@@ -431,6 +440,15 @@ esp_err_t config_store_save(const echo_config_t *config)
         ESP_LOGI(TAG, "Config saved");
     }
 
+    return err;
+}
+
+bool config_store_voice_only(void) { return atomic_load(&s_voice_only); }
+
+esp_err_t config_store_set_voice_only(bool enabled)
+{
+    esp_err_t err = config_store_set_u8_key("voice_only", enabled, "Voice-only setting saved");
+    if (err == ESP_OK) atomic_store(&s_voice_only, enabled);
     return err;
 }
 
