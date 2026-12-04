@@ -594,6 +594,9 @@ void wifi_manager_allow_upload(bool allow)
 
 bool wifi_manager_recording_quiet(void)
 {
+    if (config_store_debug_mode()) {
+        return true;
+    }
     return !atomic_load(&s_upload_allowed) && atomic_load(&s_quiet);
 }
 
@@ -604,7 +607,8 @@ static void wifi_manager_task(void *arg)
     bool battery_idle_synced = false;
 
     while (1) {
-        if (!atomic_load(&s_upload_allowed)) {
+        bool debug_mode = config_store_debug_mode();
+        if (!debug_mode && !atomic_load(&s_upload_allowed)) {
             if (!atomic_load(&s_quiet) && wifi_manager_stop_runtime()) {
                 atomic_store(&s_quiet, true);
                 ESP_LOGI(TAG, "WiFi off for PCM recording");
@@ -614,7 +618,7 @@ static void wifi_manager_task(void *arg)
             continue;
         }
         atomic_store(&s_quiet, false);
-        bool usb_present = app_state_usb_present();
+        bool usb_present = app_state_usb_present() || debug_mode;
 
         bool reload_requested = false;
         bool wifi_started = false;

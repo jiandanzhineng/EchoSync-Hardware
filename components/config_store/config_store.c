@@ -286,6 +286,7 @@ static esp_err_t config_store_set_string_key(const char *key, const char *value,
 }
 
 static atomic_bool s_voice_only;
+static atomic_bool s_debug_mode;
 
 esp_err_t config_store_init(void)
 {
@@ -301,6 +302,7 @@ esp_err_t config_store_init(void)
         uint8_t value = 0;
         if (nvs_open(CONFIG_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
             if (nvs_get_u8(handle, "voice_only", &value) == ESP_OK) atomic_store(&s_voice_only, value == 1);
+            if (nvs_get_u8(handle, "debug_mode", &value) == ESP_OK) atomic_store(&s_debug_mode, value == 1);
             nvs_close(handle);
         }
         ESP_LOGI(TAG, "NVS initialized");
@@ -449,6 +451,15 @@ esp_err_t config_store_set_voice_only(bool enabled)
 {
     esp_err_t err = config_store_set_u8_key("voice_only", enabled, "Voice-only setting saved");
     if (err == ESP_OK) atomic_store(&s_voice_only, enabled);
+    return err;
+}
+
+bool config_store_debug_mode(void) { return atomic_load(&s_debug_mode); }
+
+esp_err_t config_store_set_debug_mode(bool enabled)
+{
+    esp_err_t err = config_store_set_u8_key("debug_mode", enabled, "Debug mode setting saved");
+    if (err == ESP_OK) atomic_store(&s_debug_mode, enabled);
     return err;
 }
 

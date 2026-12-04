@@ -39,6 +39,8 @@ esp_err_t config_store_load(echo_config_t *out);
 esp_err_t config_store_save(const echo_config_t *config);
 bool config_store_voice_only(void);
 esp_err_t config_store_set_voice_only(bool enabled);
+bool config_store_debug_mode(void);
+esp_err_t config_store_set_debug_mode(bool enabled);
 uint8_t config_store_pcm_profile(void);
 esp_err_t config_store_set_pcm_profile(uint8_t profile);
 esp_err_t config_store_set_audio_gain(uint32_t gain_q8);
