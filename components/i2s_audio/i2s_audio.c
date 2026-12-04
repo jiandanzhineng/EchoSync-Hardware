@@ -1,4 +1,5 @@
 #include "i2s_audio.h"
+#include "voice_gate.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -62,10 +63,16 @@ typedef struct {
     char part_path[64];
     char ready_path[64];
     bool active;
+    bool gated;
 } audio_recording_t;
 
 static uint32_t s_pcm_rate = AUDIO_I2S_SAMPLE_RATE_HZ;
 static bool s_upload_window;
+static int16_t *s_history;
+static size_t s_history_pos, s_history_count;
+static int16_t s_frame[480];
+static size_t s_frame_fill;
+static uint8_t s_current_profile;
 static i2s_chan_handle_t s_rx_chan;
 static int32_t s_i2s_read_buffer[AUDIO_READ_FRAME_COUNT];
 static int16_t s_pcm_write_buffer[AUDIO_READ_FRAME_COUNT];
@@ -375,6 +382,7 @@ static esp_err_t select_pcm_profile(void)
         audio_hpf_init_coeffs(rate, AUDIO_HPF_CUTOFF_HZ);
     }
     app_state_update_audio_config(true, rate, 16, 1, "");
+    s_current_profile = profile;
     s_profile_gain_q8 = gain;
     app_state_update_audio_gain(gain);
     app_state_update_agc_enabled(0);
@@ -384,24 +392,15 @@ static esp_err_t select_pcm_profile(void)
     return ESP_OK;
 }
 
-static esp_err_t start_recording(audio_recording_t *recording)
+static esp_err_t open_segment(audio_recording_t *recording)
 {
-    if (!app_state_sd_mounted()) {
-        ESP_LOGW(TAG, "Cannot start recording: SD card is not mounted");
-        app_state_update_audio_error("SD not mounted");
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    esp_err_t err = select_pcm_profile();
-    if (err != ESP_OK) return err;
-    err = sd_card_begin_session(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS));
+    esp_err_t err = sd_card_begin_session(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS));
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Cannot start recording: SD session is unavailable");
         app_state_update_audio_error("SD session unavailable");
         return err;
     }
 
-    memset(recording, 0, sizeof(*recording));
 
     err = file_state_begin_recording(recording->part_path, sizeof(recording->part_path),
                                      recording->ready_path, sizeof(recording->ready_path));
@@ -491,34 +490,6 @@ static esp_err_t start_recording(audio_recording_t *recording)
 
     sd_card_unlock();
 
-    err = i2s_channel_enable(s_rx_chan);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to enable I2S channel: %s", esp_err_to_name(err));
-        if (sd_card_lock(pdMS_TO_TICKS(AUDIO_SD_LOCK_TIMEOUT_MS)) == ESP_OK) {
-            fclose(recording->file);
-            recording->file = NULL;
-            sd_card_unlock();
-        } else if (recording->file) {
-            fclose(recording->file);
-            recording->file = NULL;
-        }
-        (void)file_state_abort_recording(recording->part_path);
-        sd_card_end_session();
-        app_state_update_audio_error(esp_err_to_name(err));
-        return err;
-    }
-
-    recording->active = true;
-    xStreamBufferReset(s_ring_buf);
-    portENTER_CRITICAL(&s_audio_control_lock);
-    s_clipped_samples = 0;
-    s_peak_level = 0;
-    s_average_level = 0;
-    s_last_sound_tick = 0;
-    s_producer_reset_requested = true;
-    portEXIT_CRITICAL(&s_audio_control_lock);
-    s_recording_active = true;
-    set_stopped_for_sleep(false);
     recording->started_tick = xTaskGetTickCount();
     recording->last_sync_tick = recording->started_tick;
     const uint32_t gain_q8 = app_state_audio_gain_q8();
@@ -535,6 +506,46 @@ static esp_err_t start_recording(audio_recording_t *recording)
     return ESP_OK;
 }
 
+static esp_err_t start_recording(audio_recording_t *recording)
+{
+    memset(recording, 0, sizeof(*recording));
+    recording->gated = config_store_voice_only();
+    esp_err_t err = select_pcm_profile();
+    if (err != ESP_OK) return err;
+    s_frame_fill = s_history_pos = s_history_count = 0;
+    if (recording->gated) {
+        if (!s_history) s_history = heap_caps_malloc(24000 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_history || !voice_gate_reset(s_pcm_rate)) return ESP_ERR_NO_MEM;
+        ESP_LOGI(TAG, "Voice-only listening at %lu Hz", (unsigned long)s_pcm_rate);
+    }
+    err = i2s_channel_enable(s_rx_chan);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to enable I2S channel: %s", esp_err_to_name(err));
+        return err;
+    }
+    recording->active = true;
+    xStreamBufferReset(s_ring_buf);
+    portENTER_CRITICAL(&s_audio_control_lock);
+    s_clipped_samples = 0;
+    s_peak_level = 0;
+    s_average_level = 0;
+    s_last_sound_tick = 0;
+    s_producer_reset_requested = true;
+    portEXIT_CRITICAL(&s_audio_control_lock);
+    s_recording_active = true;
+    set_stopped_for_sleep(false);
+    if (!recording->gated) {
+        err = open_segment(recording);
+        if (err != ESP_OK) {
+            s_recording_active = recording->active = false;
+            i2s_channel_disable(s_rx_chan);
+            set_stopped_for_sleep(true);
+            return err;
+        }
+    }
+    return ESP_OK;
+}
+
 static void stop_recording(audio_recording_t *recording, const char *last_error)
 {
     if (!recording->active) {
@@ -545,6 +556,11 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
     vTaskDelay(pdMS_TO_TICKS(20));
 
     esp_err_t disable_err = i2s_channel_disable(s_rx_chan);
+    if (!recording->file) {
+        recording->active = false;
+        set_stopped_for_sleep(should_stop_for_sleep());
+        return;
+    }
     esp_err_t write_err = ESP_OK;
     int16_t tail[512];
     size_t bytes;
@@ -623,11 +639,19 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
     log_audio_task_stack_watermark("recording stop");
 }
 
+static void finish_segment(audio_recording_t *recording)
+{
+    stop_recording(recording, "");
+    if (app_state_usb_present() && !should_stop_for_sleep()) {
+        s_upload_window = true;
+        wifi_manager_allow_upload(true);
+        ESP_LOGI(TAG, "PCM paused for upload: %s", recording->ready_path);
+    }
+}
+
 static void maybe_rotate_recording(audio_recording_t *recording)
 {
-    if (!recording->active) {
-        return;
-    }
+    if (!recording->file) return;
 
     const uint32_t audio_slice_seconds = app_state_audio_slice_seconds();
     if (audio_slice_seconds == 0) {
@@ -644,12 +668,7 @@ static void maybe_rotate_recording(audio_recording_t *recording)
     ESP_LOGI(TAG, "Rotating recording segment after %lu s: %s",
              (unsigned long)audio_slice_seconds, recording->part_path);
     log_audio_task_stack_watermark("rotate request");
-    stop_recording(recording, "");
-    if (app_state_usb_present() && !should_stop_for_sleep()) {
-        s_upload_window = true;
-        wifi_manager_allow_upload(true);
-        ESP_LOGI(TAG, "PCM paused for upload: %s", recording->ready_path);
-    }
+    finish_segment(recording);
 }
 
 static void i2s_audio_producer_task(void *arg)
@@ -751,20 +770,13 @@ static void i2s_audio_producer_task(void *arg)
     }
 }
 
-static void drain_and_write_chunk(audio_recording_t *recording)
+static void write_samples(audio_recording_t *recording, const int16_t *pcm, size_t received)
 {
-    int16_t local_buf[AUDIO_CONSUMER_READ_BUF_SIZE / sizeof(int16_t)];
-    size_t received = xStreamBufferReceive(s_ring_buf, local_buf, sizeof(local_buf),
-                                           pdMS_TO_TICKS(100));
-    if (received == 0 || received % sizeof(int16_t) != 0) {
-        return;
-    }
-
     const TickType_t now = xTaskGetTickCount();
     const bool sync = now - recording->last_sync_tick >= pdMS_TO_TICKS(AUDIO_WAV_SYNC_INTERVAL_MS);
     esp_err_t err = audio_sd_lock_with_retry(AUDIO_SD_LOCK_MAX_WAIT_MS);
     if (err == ESP_OK) {
-        size_t written = fwrite(local_buf, 1, received, recording->file);
+        size_t written = fwrite(pcm, 1, received, recording->file);
         recording->data_bytes += written;
         if (written != received) err = ESP_FAIL;
         if (err == ESP_OK && sync) err = sync_open_wav_file_locked(recording->file, (uint32_t)recording->data_bytes);
@@ -798,12 +810,59 @@ static void drain_and_write_chunk(audio_recording_t *recording)
                                     peak, average, sound_detected);
 }
 
+static void drain_and_write_chunk(audio_recording_t *recording)
+{
+    int16_t local_buf[AUDIO_CONSUMER_READ_BUF_SIZE / sizeof(int16_t)];
+    size_t received = xStreamBufferReceive(s_ring_buf, local_buf, sizeof(local_buf),
+                                           pdMS_TO_TICKS(100));
+    if (received == 0 || received % sizeof(int16_t) != 0) {
+        return;
+    }
+
+    write_samples(recording, local_buf, received);
+}
+
+static void consume_voice_frame(audio_recording_t *recording)
+{
+    const size_t samples = s_pcm_rate / 50;
+    size_t bytes = xStreamBufferReceive(s_ring_buf, s_frame + s_frame_fill,
+                                        (samples - s_frame_fill) * sizeof(int16_t), pdMS_TO_TICKS(100));
+    s_frame_fill += bytes / sizeof(int16_t);
+    if (s_frame_fill != samples) return;
+    s_frame_fill = 0;
+    bool trigger = voice_gate_update(s_frame);
+    if (recording->file) {
+        write_samples(recording, s_frame, samples * sizeof(int16_t));
+        if (recording->active && voice_gate_finished()) finish_segment(recording);
+        return;
+    }
+
+    // The one-second history is exactly 50 frames, so a frame never straddles its end.
+    memcpy(s_history + s_history_pos, s_frame, samples * sizeof(int16_t));
+    s_history_pos = (s_history_pos + samples) % s_pcm_rate;
+    if (s_history_count < s_pcm_rate) s_history_count += samples;
+    if (!trigger) return;
+    if (open_segment(recording) != ESP_OK) {
+        stop_recording(recording, "voice file open failed");
+        return;
+    }
+    size_t oldest = (s_history_pos + s_pcm_rate - s_history_count) % s_pcm_rate;
+    size_t first = s_pcm_rate - oldest;
+    if (first > s_history_count) first = s_history_count;
+    write_samples(recording, s_history + oldest, first * sizeof(int16_t));
+    if (recording->active && first < s_history_count) {
+        write_samples(recording, s_history, (s_history_count - first) * sizeof(int16_t));
+    }
+    ESP_LOGI(TAG, "Voice trigger, %u ms pre-roll", (unsigned)(s_history_count * 1000 / s_pcm_rate));
+}
+
 static void i2s_audio_task(void *arg)
 {
     (void)arg;
     audio_recording_t recording = {0};
     TickType_t last_start_attempt_tick = 0;
 
+    TickType_t last_profile_check = 0;
     static echo_app_status_t upload_status;
     log_audio_task_stack_watermark("task start");
 
@@ -850,7 +909,18 @@ static void i2s_audio_task(void *arg)
         }
 
         if (recording.active) {
-            drain_and_write_chunk(&recording);
+            bool changed = recording.gated != config_store_voice_only();
+            if (recording.gated && !recording.file && xTaskGetTickCount() - last_profile_check >= pdMS_TO_TICKS(1000)) {
+                last_profile_check = xTaskGetTickCount();
+                changed |= s_current_profile != config_store_pcm_profile();
+            }
+            if (changed) {
+                if (recording.file) finish_segment(&recording);
+                else stop_recording(&recording, "");
+                continue;
+            }
+            if (recording.gated) consume_voice_frame(&recording);
+            else drain_and_write_chunk(&recording);
             maybe_rotate_recording(&recording);
         } else {
             vTaskDelay(pdMS_TO_TICKS(50));
