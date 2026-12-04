@@ -359,6 +359,17 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "<div class=\"hint\">有效范围：60 至 86400 秒，达到时长后自动将 `.part` 封存为 `.wav`。</div>"
         "</div>"
         "<div class=\"panel\">"
+        "<label class=\"label\" for=\"pcmProfile\">PCM 录音档位</label>"
+        "<select id=\"pcmProfile\">"
+        "<option value=\"1\">档位 1：16 kHz / 2x 增益</option>"
+        "<option value=\"2\">档位 2：16 kHz / 3x 增益</option>"
+        "<option value=\"3\">档位 3：24 kHz / 2x 增益</option>"
+        "<option value=\"4\">档位 4：24 kHz / 3x 增益</option>"
+        "</select>"
+        "<label class=\"checkbox\" style=\"margin-top:12px\"><input id=\"voiceOnly\" type=\"checkbox\"><span>只保存人声（VAD 触发录音）</span></label>"
+        "<div class=\"hint\">档位在下一分段生效；开启只保存人声后，检测到人声才落盘（含约 1 秒预录，静音约 3 秒结束）。</div>"
+        "</div>"
+        "<div class=\"panel\">"
         "<label class=\"label\">指示灯与调试</label>"
         "<label class=\"checkbox\"><input id=\"ledEnabled\" type=\"checkbox\"><span>启用状态指示灯</span></label>"
         "<label class=\"checkbox\" style=\"margin-top:12px\"><input id=\"debugMode\" type=\"checkbox\"><span>调试模式（ON 时始终保持 WiFi 连接）</span></label>"
@@ -459,6 +470,8 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "document.getElementById('agcTarget').value=String(cfg.agc_target_q8||8192);"
         "document.getElementById('ledEnabled').checked=!!cfg.led_enabled;"
         "document.getElementById('debugMode').checked=!!cfg.debug_mode;"
+        "document.getElementById('pcmProfile').value=String(cfg.pcm_profile||1);"
+        "document.getElementById('voiceOnly').checked=!!cfg.voice_only;"
         "document.getElementById('wifiSsid').value=cfg.wifi_ssid||'';"
         "document.getElementById('wifiPassword').value='';"
         "document.getElementById('clearWifiPassword').checked=false;"
@@ -468,7 +481,7 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "document.getElementById('uploadDir').value=cfg.upload_dir||'/';"
         "document.getElementById('clearWebdavPassword').checked=false;"
         "}"
-        "setText('coreState','当前：'+(cfg.device_name||'EchoSync')+' | 增益 '+gainText(cfg.audio_gain_q8||1024)+' | 分段 '+sliceText(cfg.record_slice_seconds||300)+' | LED '+(cfg.led_enabled?'开':'关')+' | 调试模式 '+(cfg.debug_mode?'开':'关'));"
+        "setText('coreState','当前：'+(cfg.device_name||'EchoSync')+' | 档位 '+(cfg.pcm_profile||1)+' | '+(cfg.voice_only?'只录人声':'连续录音')+' | 分段 '+sliceText(cfg.record_slice_seconds||300)+' | LED '+(cfg.led_enabled?'开':'关')+' | 调试模式 '+(cfg.debug_mode?'开':'关'));"
         "setText('wifiStoredState',cfg.wifi_ssid_present?(cfg.wifi_ssid||'已保存'):'未配置');"
         "setText('wifiPasswordState',cfg.wifi_password_present?'已存入 NVS':'空 / 开放网络');"
         "setText('wifiRuntimeState',wifiSummary(status,cfg));"
@@ -515,12 +528,14 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "agc_target_q8:document.getElementById('agcTarget').value,"
         "record_slice_seconds:document.getElementById('sliceSeconds').value,"
         "led_enabled:document.getElementById('ledEnabled').checked?'1':'0',"
-        "debug_mode:document.getElementById('debugMode').checked?'1':'0'"
+        "debug_mode:document.getElementById('debugMode').checked?'1':'0',"
+        "pcm_profile:document.getElementById('pcmProfile').value,"
+        "voice_only:document.getElementById('voiceOnly').checked?'1':'0'"
         "});"
         "const r=await fetch('/api/settings/core?'+params.toString(),{method:'POST'});"
         "if(!r.ok){setText('coreState','保存失败：'+await r.text());return;}"
         "const d=await r.json();"
-        "setText('coreState','已保存：'+d.device_name+' | 增益 '+gainText(d.audio_gain_q8)+' | 分段 '+sliceText(d.record_slice_seconds)+' | LED '+(d.led_enabled?'开':'关')+' | 调试模式 '+(d.debug_mode?'开':'关'));"
+        "setText('coreState','已保存：'+d.device_name+' | 档位 '+d.pcm_profile+' | '+(d.voice_only?'只录人声':'连续录音')+' | 分段 '+sliceText(d.record_slice_seconds)+' | LED '+(d.led_enabled?'开':'关')+' | 调试模式 '+(d.debug_mode?'开':'关'));"
         "}"
         "async function saveWifi(){"
         "const params=new URLSearchParams({wifi_ssid:document.getElementById('wifiSsid').value.trim(),clear_wifi_password:document.getElementById('clearWifiPassword').checked?'1':'0'});"
@@ -591,6 +606,8 @@ static esp_err_t settings_api_get_handler(httpd_req_t *req)
              "\"device_name\":\"%s\","
              "\"led_enabled\":%s,"
              "\"debug_mode\":%s,"
+             "\"pcm_profile\":%u,"
+             "\"voice_only\":%s,"
              "\"record_slice_seconds\":%lu,"
              "\"audio_gain_q8\":%lu,"
              "\"agc_enabled\":%s,"
@@ -611,6 +628,8 @@ static esp_err_t settings_api_get_handler(httpd_req_t *req)
              config.device_name,
              config.led_enabled ? "true" : "false",
              config_store_debug_mode() ? "true" : "false",
+             (unsigned)config_store_pcm_profile(),
+             config_store_voice_only() ? "true" : "false",
              (unsigned long)config.record_slice_seconds,
              (unsigned long)config.audio_gain_q8,
              config.agc_enabled ? "true" : "false",
@@ -1223,6 +1242,31 @@ static esp_err_t settings_core_post_handler(httpd_req_t *req)
         }
     }
 
+    char profile_value[8] = {0};
+    bool has_pcm_profile = (httpd_query_key_value(query, "pcm_profile", profile_value, sizeof(profile_value)) == ESP_OK);
+    uint8_t pcm_profile = config_store_pcm_profile();
+    if (has_pcm_profile) {
+        end = NULL;
+        unsigned long p = strtoul(profile_value, &end, 10);
+        if (!end || *end != '\0' || p < 1 || p > 4) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid pcm profile");
+        }
+        pcm_profile = (uint8_t)p;
+    }
+
+    char voice_value[8] = {0};
+    bool has_voice_only = (httpd_query_key_value(query, "voice_only", voice_value, sizeof(voice_value)) == ESP_OK);
+    bool voice_only = config_store_voice_only();
+    if (has_voice_only) {
+        if (strcmp(voice_value, "1") == 0) {
+            voice_only = true;
+        } else if (strcmp(voice_value, "0") == 0) {
+            voice_only = false;
+        } else {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid voice only");
+        }
+    }
+
     echo_config_t config;
     config_store_get_defaults(&config);
     esp_err_t load_err = config_store_load(&config);
@@ -1250,6 +1294,20 @@ static esp_err_t settings_core_post_handler(httpd_req_t *req)
             return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "save debug mode failed");
         }
     }
+    if (has_pcm_profile) {
+        esp_err_t prof_err = config_store_set_pcm_profile(pcm_profile);
+        if (prof_err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to save pcm profile: %s", esp_err_to_name(prof_err));
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "save pcm profile failed");
+        }
+    }
+    if (has_voice_only) {
+        esp_err_t vo_err = config_store_set_voice_only(voice_only);
+        if (vo_err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to save voice only: %s", esp_err_to_name(vo_err));
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "save voice only failed");
+        }
+    }
 
     app_state_update_audio_gain(gain_q8);
     app_state_update_agc_enabled(agc_enabled ? 1 : 0);
@@ -1257,14 +1315,16 @@ static esp_err_t settings_core_post_handler(httpd_req_t *req)
     app_state_update_audio_slice_seconds(slice_seconds);
     status_led_set_enabled(led_enabled);
     ble_config_apply_device_name(config.device_name);
-    ESP_LOGI(TAG, "Core settings saved: name=%s gain=%lu slice=%lu led=%s debug=%s",
+    ESP_LOGI(TAG, "Core settings saved: name=%s gain=%lu slice=%lu led=%s debug=%s profile=%u voice_only=%s",
              config.device_name,
              (unsigned long)config.audio_gain_q8,
              (unsigned long)config.record_slice_seconds,
              config.led_enabled ? "on" : "off",
-             config_store_debug_mode() ? "on" : "off");
+             config_store_debug_mode() ? "on" : "off",
+             (unsigned)config_store_pcm_profile(),
+             config_store_voice_only() ? "on" : "off");
 
-    char json[320];
+    char json[384];
     snprintf(json, sizeof(json),
              "{"
              "\"ok\":true,"
@@ -1274,7 +1334,9 @@ static esp_err_t settings_core_post_handler(httpd_req_t *req)
              "\"agc_target_q8\":%lu,"
              "\"record_slice_seconds\":%lu,"
              "\"led_enabled\":%s,"
-             "\"debug_mode\":%s"
+             "\"debug_mode\":%s,"
+             "\"pcm_profile\":%u,"
+             "\"voice_only\":%s"
              "}",
              config.device_name,
              (unsigned long)config.audio_gain_q8,
@@ -1282,7 +1344,9 @@ static esp_err_t settings_core_post_handler(httpd_req_t *req)
              (unsigned long)config.agc_target_q8,
              (unsigned long)config.record_slice_seconds,
              config.led_enabled ? "true" : "false",
-             config_store_debug_mode() ? "true" : "false");
+             config_store_debug_mode() ? "true" : "false",
+             (unsigned)config_store_pcm_profile(),
+             config_store_voice_only() ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
