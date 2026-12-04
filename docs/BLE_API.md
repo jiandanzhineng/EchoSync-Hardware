@@ -53,6 +53,8 @@ EchoSync 录音笔在 **插电状态**（USB VBUS 在位）下开启 BLE GATT Se
 | `000c` | Upload Dir | `10cd000c-8a31-4a60-9188-42f47f55ae10` | R/W | Text | WebDAV 上传目录，默认 `/`；写空字符串会归一化为 `/`；非空时必须以 `/` 开头，仅允许 ASCII 字母、数字、`/`、`-`、`_`、`.`，最长 127 字节 |
 | `0006` | Status | `10cd0006-8a31-4a60-9188-42f47f55ae10` | R | Text | 只读状态摘要，管道分隔文本，例如 `ready | connected | EchoSync | rtc updated from ble` |
 | `000f` | Device IP | `10cd000f-8a31-4a60-9188-42f47f55ae10` | R | Text | 当前设备 IP；STA 已联网时返回 STA IP，未联网但 SoftAP 开启时返回 `192.168.4.1`，无可用 IP 时返回 `0.0.0.0` |
+| `0010` | PCM Profile | `10cd0010-8a31-4a60-9188-42f47f55ae10` | R/W | Text decimal | PCM 录音档位 `1`~`6`；1~4 为 16-bit 防削波直听（16/24 kHz、2x/3x），5~6 为 24-bit 1x 无压缩后期专用（16/24 kHz）；下段录音生效 |
+| `0011` | Voice Only | `10cd0011-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | 只保存人声（VAD 触发录音）；`0` 连续录音，`1` 只保存人声 |
 
 ## 完整 UUID 对照表
 
@@ -74,6 +76,8 @@ WebDAV Password:  10cd000b-8a31-4a60-9188-42f47f55ae10
 Upload Dir:       10cd000c-8a31-4a60-9188-42f47f55ae10
 Status:           10cd0006-8a31-4a60-9188-42f47f55ae10
 Device IP:        10cd000f-8a31-4a60-9188-42f47f55ae10
+PCM Profile:      10cd0010-8a31-4a60-9188-42f47f55ae10
+Voice Only:       10cd0011-8a31-4a60-9188-42f47f55ae10
 ```
 
 ## 数据格式详解

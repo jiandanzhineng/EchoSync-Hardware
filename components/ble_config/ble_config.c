@@ -598,7 +598,10 @@ static int ble_config_access(uint16_t conn_handle, uint16_t attr_handle,
             return config_store_set_voice_only(text[0] == '1') == ESP_OK ? 0 : BLE_ATT_ERR_UNLIKELY;
         case BLE_CFG_CHAR_PCM_PROFILE:
             rc = ble_config_read_text(ctxt->om, text, sizeof(text));
-            if (rc || text[0] < '1' || text[0] > '4' || text[1] != 0) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            if (rc || text[0] < ('0' + CONFIG_STORE_PCM_PROFILE_MIN) ||
+                text[0] > ('0' + CONFIG_STORE_PCM_PROFILE_MAX) || text[1] != 0) {
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
             return config_store_set_pcm_profile(text[0] - '0') == ESP_OK ? 0 : BLE_ATT_ERR_UNLIKELY;
         case BLE_CFG_CHAR_AUDIO_GAIN: {
             rc = ble_config_read_text(ctxt->om, text, sizeof(text));
