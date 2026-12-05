@@ -215,7 +215,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "setText('filessub','总计 '+d.sd_recording_file_count+' 个文件，最近事件：'+(d.file_last_error||'无'));"
         "if(!d.audio_enabled){setText('audio','已禁用');setText('audiosub','音频采集已禁用');}"
         "else if(!d.audio_ready){setText('audio','未就绪');setText('audiosub',d.audio_last_error||'正在初始化');}"
-        "else if(d.audio_recording){setText('audio','录音中 '+gainText(d)+agcText(d));setText('audiosub','已录 '+d.audio_recorded_bytes+' 字节，分段 '+d.audio_slice_seconds+' 秒，当前文件 '+(d.audio_last_file||''));}"
+        "else if(d.audio_recording){setText('audio','录音中 '+gainText(d)+agcText(d));setText('audiosub',d.audio_sample_rate_hz+' Hz / '+d.audio_bits_per_sample+'-bit，已录 '+d.audio_recorded_bytes+' 字节，分段 '+d.audio_slice_seconds+' 秒，当前文件 '+(d.audio_last_file||''));}"
         "else{setText('audio','空闲 '+gainText(d)+agcText(d));setText('audiosub',d.audio_sample_rate_hz+' Hz，'+d.audio_bits_per_sample+'-bit 单声道，SD 卡就绪后自动录音');}"
         "setText('levels','峰值 '+levelText(d.audio_peak_level));"
         "setText('levelsub','均值 '+levelText(d.audio_average_level)+'，削波 '+d.audio_clipped_samples+'，声音'+(d.audio_sound_detected?'已检测到':'安静')+(d.audio_last_error?('，上次停止：'+d.audio_last_error):''));"
@@ -361,13 +361,15 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "<div class=\"panel\">"
         "<label class=\"label\" for=\"pcmProfile\">PCM 录音档位</label>"
         "<select id=\"pcmProfile\">"
-        "<option value=\"1\">档位 1：16 kHz / 2x 增益</option>"
-        "<option value=\"2\">档位 2：16 kHz / 3x 增益</option>"
-        "<option value=\"3\">档位 3：24 kHz / 2x 增益</option>"
-        "<option value=\"4\">档位 4：24 kHz / 3x 增益</option>"
+        "<option value=\"1\">档位 1：16 kHz / 16-bit / 2x 增益（防削波）</option>"
+        "<option value=\"2\">档位 2：16 kHz / 16-bit / 3x 增益（防削波）</option>"
+        "<option value=\"3\">档位 3：24 kHz / 16-bit / 2x 增益（防削波）</option>"
+        "<option value=\"4\">档位 4：24 kHz / 16-bit / 3x 增益（防削波）</option>"
+        "<option value=\"5\">档位 5：16 kHz / 24-bit / 1x 原始（后期推荐）</option>"
+        "<option value=\"6\">档位 6：24 kHz / 24-bit / 1x 原始（宽带后期）</option>"
         "</select>"
         "<label class=\"checkbox\" style=\"margin-top:12px\"><input id=\"voiceOnly\" type=\"checkbox\"><span>只保存人声（VAD 触发录音）</span></label>"
-        "<div class=\"hint\">档位在下一分段生效；开启只保存人声后，检测到人声才落盘（含约 1 秒预录，静音约 3 秒结束）。</div>"
+        "<div class=\"hint\">档位 1~4 内置 160 Hz 高通与软限幅，适合直听；档位 5~6 保留完整 24-bit 动态范围，交给后期处理无削波。档位在下一分段生效。</div>"
         "</div>"
         "<div class=\"panel\">"
         "<label class=\"label\">指示灯与调试</label>"
@@ -1248,7 +1250,7 @@ static esp_err_t settings_core_post_handler(httpd_req_t *req)
     if (has_pcm_profile) {
         end = NULL;
         unsigned long p = strtoul(profile_value, &end, 10);
-        if (!end || *end != '\0' || p < 1 || p > 4) {
+        if (!end || *end != '\0' || p < CONFIG_STORE_PCM_PROFILE_MIN || p > CONFIG_STORE_PCM_PROFILE_MAX) {
             return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid pcm profile");
         }
         pcm_profile = (uint8_t)p;

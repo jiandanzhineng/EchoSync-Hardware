@@ -1,4 +1,5 @@
 #include "ble_config.h"
+#include "ble_keepalive_policy.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -17,6 +18,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "host/ble_gap.h"
@@ -127,6 +129,12 @@ static bool s_host_synced;
 static bool s_advertising;
 static bool s_connected;
 static bool s_adv_restart_pending;
+static bool s_adv_battery_interval;
+static bool s_boot_ready_valid;
+static uint64_t s_boot_ready_ms;
+static uint64_t s_last_activity_ms;
+static uint64_t s_disconnect_grace_until_ms;
+static bool s_suppress_disconnect_grace;
 static uint8_t s_own_addr_type;
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static char s_device_name[CONFIG_STORE_DEVICE_NAME_MAX_LEN] = BLE_CONFIG_DEVICE_NAME_PREFIX;
@@ -137,6 +145,20 @@ extern void ble_store_config_init(void);
 
 static void ble_config_publish_state(void);
 static int ble_config_gap_event(struct ble_gap_event *event, void *arg);
+
+static uint64_t ble_config_now_ms(void)
+{
+    int64_t now_us = esp_timer_get_time();
+    return now_us > 0 ? (uint64_t)(now_us / 1000LL) : 0ULL;
+}
+
+static void ble_config_touch_activity(void)
+{
+    uint64_t now_ms = ble_config_now_ms();
+    portENTER_CRITICAL(&s_ble_lock);
+    s_last_activity_ms = now_ms;
+    portEXIT_CRITICAL(&s_ble_lock);
+}
 
 static void ble_config_set_status_locked(const char *fmt, ...)
 {
@@ -321,7 +343,9 @@ static int ble_config_append_text(struct os_mbuf *om, const char *text)
            0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
-static int ble_config_start_advertising(void)
+static int ble_config_start_advertising(bool use_battery_interval,
+                                        ble_keepalive_mode_t mode,
+                                        uint32_t remaining_ms)
 {
     char device_name[CONFIG_STORE_DEVICE_NAME_MAX_LEN];
     struct ble_hs_adv_fields adv_fields = {0};
@@ -362,8 +386,13 @@ static int ble_config_start_advertising(void)
 
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    adv_params.itvl_min = BLE_GAP_ADV_FAST_INTERVAL1_MIN;
-    adv_params.itvl_max = BLE_GAP_ADV_FAST_INTERVAL2_MIN;
+    if (use_battery_interval) {
+        adv_params.itvl_min = BLE_KEEPALIVE_BATTERY_ADV_ITVL_MIN;
+        adv_params.itvl_max = BLE_KEEPALIVE_BATTERY_ADV_ITVL_MAX;
+    } else {
+        adv_params.itvl_min = BLE_GAP_ADV_FAST_INTERVAL1_MIN;
+        adv_params.itvl_max = BLE_GAP_ADV_FAST_INTERVAL2_MIN;
+    }
 
     rc = ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER, &adv_params,
                            ble_config_gap_event, NULL);
@@ -373,14 +402,25 @@ static int ble_config_start_advertising(void)
         return rc;
     }
 
+    unsigned long remaining_s = (unsigned long)((remaining_ms + 999U) / 1000U);
     portENTER_CRITICAL(&s_ble_lock);
     s_advertising = true;
     s_adv_restart_pending = false;
+    s_adv_battery_interval = use_battery_interval;
     ble_config_set_error_locked(NULL);
-    ble_config_set_status_locked("advertising as %s", device_name);
+    if (mode == BLE_KEEPALIVE_MODE_BOOT_WINDOW) {
+        ble_config_set_status_locked("boot window (%lus left)", remaining_s);
+    } else if (mode == BLE_KEEPALIVE_MODE_DISCONNECT_GRACE) {
+        ble_config_set_status_locked("disconnect grace (%lus left)", remaining_s);
+    } else {
+        ble_config_set_status_locked("advertising (usb) as %s", device_name);
+    }
     portEXIT_CRITICAL(&s_ble_lock);
     ble_config_publish_state();
-    ESP_LOGI(TAG, "BLE advertising started as %s", device_name);
+    ESP_LOGI(TAG, "BLE advertising started as %s (mode=%s, interval=%s)",
+             device_name,
+             ble_keepalive_mode_name(mode),
+             use_battery_interval ? "battery 100-150ms" : "usb fast");
     return 0;
 }
 
@@ -402,14 +442,19 @@ static int ble_config_gap_event(struct ble_gap_event *event, void *arg)
     (void)arg;
 
     switch (event->type) {
-    case BLE_GAP_EVENT_CONNECT:
+    case BLE_GAP_EVENT_CONNECT: {
+        uint64_t now_ms = ble_config_now_ms();
+        bool usb_present = app_state_usb_present();
         portENTER_CRITICAL(&s_ble_lock);
         s_advertising = false;
         if (event->connect.status == 0) {
             s_connected = true;
             s_conn_handle = event->connect.conn_handle;
+            s_last_activity_ms = now_ms;
+            s_disconnect_grace_until_ms = 0;
+            s_suppress_disconnect_grace = false;
             ble_config_set_error_locked(NULL);
-            ble_config_set_status_locked("connected");
+            ble_config_set_status_locked(usb_present ? "connected (usb)" : "battery connected");
         } else {
             s_connected = false;
             s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -417,17 +462,42 @@ static int ble_config_gap_event(struct ble_gap_event *event, void *arg)
         }
         portEXIT_CRITICAL(&s_ble_lock);
         ble_config_publish_state();
+        if (event->connect.status == 0) {
+            ESP_LOGI(TAG, "BLE connected: conn=%u usb=%d",
+                     event->connect.conn_handle, usb_present ? 1 : 0);
+        }
         return 0;
+    }
 
-    case BLE_GAP_EVENT_DISCONNECT:
+    case BLE_GAP_EVENT_DISCONNECT: {
+        uint64_t now_ms = ble_config_now_ms();
+        bool usb_present = app_state_usb_present();
+        bool sleep_pending = app_state_sleep_pending();
+        uint64_t grace_until = 0;
+
         portENTER_CRITICAL(&s_ble_lock);
+        bool suppress_grace = s_suppress_disconnect_grace;
+        s_suppress_disconnect_grace = false;
         s_connected = false;
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_advertising = false;
-        ble_config_set_status_locked("disconnected (%d)", event->disconnect.reason);
+        grace_until = ble_keepalive_compute_disconnect_grace_until(
+            now_ms, usb_present, sleep_pending, suppress_grace);
+        s_disconnect_grace_until_ms = grace_until;
+        if (grace_until != 0) {
+            ble_config_set_status_locked(
+                "disconnect grace (%us)",
+                (unsigned)(BLE_KEEPALIVE_DISCONNECT_GRACE_MS / 1000ULL));
+        } else {
+            ble_config_set_status_locked("disconnected (%d)", event->disconnect.reason);
+        }
         portEXIT_CRITICAL(&s_ble_lock);
         ble_config_publish_state();
+        ESP_LOGI(TAG, "BLE disconnected: reason=%d usb=%d sleep=%d grace=%s",
+                 event->disconnect.reason, usb_present ? 1 : 0, sleep_pending ? 1 : 0,
+                 grace_until != 0 ? "30s" : "none");
         return 0;
+    }
 
     case BLE_GAP_EVENT_ADV_COMPLETE:
         portENTER_CRITICAL(&s_ble_lock);
@@ -454,6 +524,15 @@ static int ble_config_access(uint16_t conn_handle, uint16_t attr_handle,
     (void)attr_handle;
     const ble_cfg_char_id_t char_id = (ble_cfg_char_id_t)(intptr_t)arg;
     char text[BLE_CONFIG_STATUS_MAX_LEN];
+
+    switch (ctxt->op) {
+    case BLE_GATT_ACCESS_OP_READ_CHR:
+    case BLE_GATT_ACCESS_OP_WRITE_CHR:
+        ble_config_touch_activity();
+        break;
+    default:
+        break;
+    }
 
     switch (ctxt->op) {
     case BLE_GATT_ACCESS_OP_READ_CHR: {
@@ -598,7 +677,10 @@ static int ble_config_access(uint16_t conn_handle, uint16_t attr_handle,
             return config_store_set_voice_only(text[0] == '1') == ESP_OK ? 0 : BLE_ATT_ERR_UNLIKELY;
         case BLE_CFG_CHAR_PCM_PROFILE:
             rc = ble_config_read_text(ctxt->om, text, sizeof(text));
-            if (rc || text[0] < '1' || text[0] > '4' || text[1] != 0) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            if (rc || text[0] < ('0' + CONFIG_STORE_PCM_PROFILE_MIN) ||
+                text[0] > ('0' + CONFIG_STORE_PCM_PROFILE_MAX) || text[1] != 0) {
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
             return config_store_set_pcm_profile(text[0] - '0') == ESP_OK ? 0 : BLE_ATT_ERR_UNLIKELY;
         case BLE_CFG_CHAR_AUDIO_GAIN: {
             rc = ble_config_read_text(ctxt->om, text, sizeof(text));
@@ -1019,6 +1101,8 @@ static void ble_config_on_reset(int reason)
     s_host_synced = false;
     s_advertising = false;
     s_connected = false;
+    s_adv_battery_interval = false;
+    s_suppress_disconnect_grace = false;
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     ble_config_set_error_locked("host reset");
     ble_config_set_status_locked("host reset (%d)", reason);
@@ -1042,14 +1126,20 @@ static void ble_config_on_sync(void)
         return;
     }
 
+    uint64_t now_ms = ble_config_now_ms();
     portENTER_CRITICAL(&s_ble_lock);
     s_stack_ready = true;
     s_host_synced = true;
+    if (!s_boot_ready_valid) {
+        s_boot_ready_ms = now_ms;
+        s_boot_ready_valid = true;
+    }
     ble_config_set_error_locked(NULL);
     ble_config_set_status_locked("host synced");
     portEXIT_CRITICAL(&s_ble_lock);
     ble_config_publish_state();
-    ESP_LOGI(TAG, "NimBLE host synchronized");
+    ESP_LOGI(TAG, "NimBLE host synchronized (boot window %us)",
+             (unsigned)(BLE_KEEPALIVE_BOOT_WINDOW_MS / 1000ULL));
 }
 
 static void ble_config_host_task(void *param)
@@ -1060,77 +1150,173 @@ static void ble_config_host_task(void *param)
     nimble_port_freertos_deinit();
 }
 
+static void ble_config_apply_mode_status_locked(ble_keepalive_mode_t mode, uint32_t remaining_ms)
+{
+    unsigned long remaining_s = (unsigned long)((remaining_ms + 999U) / 1000U);
+    switch (mode) {
+    case BLE_KEEPALIVE_MODE_SLEEP_FORCED:
+        ble_config_set_status_locked("sleep pending, ble stopped");
+        break;
+    case BLE_KEEPALIVE_MODE_USB:
+        ble_config_set_status_locked(s_connected ? "connected (usb)" : "usb active");
+        break;
+    case BLE_KEEPALIVE_MODE_BOOT_WINDOW:
+        ble_config_set_status_locked("boot window (%lus left)", remaining_s);
+        break;
+    case BLE_KEEPALIVE_MODE_BATTERY_CONNECTED:
+        ble_config_set_status_locked("battery connected");
+        break;
+    case BLE_KEEPALIVE_MODE_DISCONNECT_GRACE:
+        ble_config_set_status_locked("disconnect grace (%lus left)", remaining_s);
+        break;
+    case BLE_KEEPALIVE_MODE_IDLE_TIMEOUT:
+        ble_config_set_status_locked("battery idle timeout, disconnecting");
+        break;
+    case BLE_KEEPALIVE_MODE_BATTERY_IDLE:
+    default:
+        ble_config_set_status_locked("battery idle, ble stopped");
+        break;
+    }
+}
+
 static void ble_config_control_task(void *arg)
 {
     (void)arg;
-    bool usb_absent_idle_reported = false;
+    bool prev_usb_present = app_state_usb_present();
+    bool has_prev_mode = false;
+    ble_keepalive_mode_t prev_mode = BLE_KEEPALIVE_MODE_BATTERY_IDLE;
 
     while (1) {
         bool usb_present = app_state_usb_present();
+        bool sleep_pending = app_state_sleep_pending();
+        uint64_t now_ms = ble_config_now_ms();
 
         bool ready = false;
         bool advertising = false;
         bool connected = false;
         bool restart_pending = false;
+        bool adv_battery_interval = false;
+        bool boot_ready_valid = false;
+        uint64_t boot_ready_ms = 0;
+        uint64_t last_activity_ms = 0;
+        uint64_t disconnect_grace_until_ms = 0;
         uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
-        ble_config_copy_state(&ready, &advertising, &connected, &conn_handle,
-                              NULL, 0, NULL, 0, &restart_pending);
+
+        portENTER_CRITICAL(&s_ble_lock);
+        ready = s_stack_ready;
+        advertising = s_advertising;
+        connected = s_connected;
+        restart_pending = s_adv_restart_pending;
+        adv_battery_interval = s_adv_battery_interval;
+        boot_ready_valid = s_boot_ready_valid;
+        boot_ready_ms = s_boot_ready_ms;
+        if (prev_usb_present && !usb_present && s_connected) {
+            /* Start battery idle countdown from the moment USB is unplugged. */
+            s_last_activity_ms = now_ms;
+        }
+        last_activity_ms = s_last_activity_ms;
+        disconnect_grace_until_ms = s_disconnect_grace_until_ms;
+        conn_handle = s_conn_handle;
+        portEXIT_CRITICAL(&s_ble_lock);
+
+        if (prev_usb_present && !usb_present && connected) {
+            ESP_LOGI(TAG,
+                     "USB removed while BLE connected; keeping link and starting %us idle timer",
+                     (unsigned)(BLE_KEEPALIVE_IDLE_TIMEOUT_MS / 1000ULL));
+        }
+        prev_usb_present = usb_present;
 
         if (!ready) {
-            usb_absent_idle_reported = false;
+            has_prev_mode = false;
             ble_config_publish_state();
             vTaskDelay(pdMS_TO_TICKS(BLE_CONFIG_TASK_INTERVAL_MS));
             continue;
         }
 
-        if (!usb_present) {
-            if (connected && conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-                int rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-                if (rc != 0 && rc != BLE_HS_ENOTCONN) {
-                    ESP_LOGW(TAG, "Failed to terminate BLE connection: rc=%d", rc);
-                }
-                usb_absent_idle_reported = false;
+        ble_keepalive_input_t policy_in = {
+            .sleep_pending = sleep_pending,
+            .usb_present = usb_present,
+            .connected = connected,
+            .now_ms = now_ms,
+            .boot_ready_ms = boot_ready_ms,
+            .boot_ready_valid = boot_ready_valid,
+            .last_activity_ms = last_activity_ms,
+            .disconnect_grace_until_ms = disconnect_grace_until_ms,
+        };
+        ble_keepalive_decision_t decision = ble_keepalive_evaluate(&policy_in);
+
+        if (decision.clear_disconnect_grace) {
+            portENTER_CRITICAL(&s_ble_lock);
+            s_disconnect_grace_until_ms = 0;
+            portEXIT_CRITICAL(&s_ble_lock);
+        }
+
+        if (!has_prev_mode || decision.mode != prev_mode) {
+            portENTER_CRITICAL(&s_ble_lock);
+            ble_config_apply_mode_status_locked(decision.mode, decision.remaining_ms);
+            portEXIT_CRITICAL(&s_ble_lock);
+            ESP_LOGI(TAG, "BLE keepalive mode -> %s (usb=%d, sleep=%d, conn=%d, adv=%d, rem=%lus)",
+                     ble_keepalive_mode_name(decision.mode),
+                     usb_present ? 1 : 0,
+                     sleep_pending ? 1 : 0,
+                     connected ? 1 : 0,
+                     advertising ? 1 : 0,
+                     (unsigned long)((decision.remaining_ms + 999U) / 1000U));
+            prev_mode = decision.mode;
+            has_prev_mode = true;
+        }
+
+        if (decision.should_disconnect && connected && conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+            portENTER_CRITICAL(&s_ble_lock);
+            /* Sleep-forced or idle-timeout disconnects must not open a 30s grace window. */
+            s_suppress_disconnect_grace = true;
+            s_disconnect_grace_until_ms = 0;
+            ble_config_apply_mode_status_locked(decision.mode, decision.remaining_ms);
+            portEXIT_CRITICAL(&s_ble_lock);
+
+            ESP_LOGI(TAG, "Terminating BLE connection (mode=%s, conn=%u)",
+                     ble_keepalive_mode_name(decision.mode), conn_handle);
+            int rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            if (rc != 0 && rc != BLE_HS_ENOTCONN) {
+                ESP_LOGW(TAG, "Failed to terminate BLE connection: rc=%d", rc);
             }
+        }
+
+        if (!decision.should_advertise) {
             if (advertising) {
                 ble_config_stop_advertising();
+                advertising = false;
                 portENTER_CRITICAL(&s_ble_lock);
-                ble_config_set_status_locked("usb absent, ble idle");
+                ble_config_apply_mode_status_locked(decision.mode, decision.remaining_ms);
                 portEXIT_CRITICAL(&s_ble_lock);
-                usb_absent_idle_reported = false;
+                ESP_LOGI(TAG, "BLE advertising stopped (mode=%s)",
+                         ble_keepalive_mode_name(decision.mode));
             }
-            if (!connected && !advertising) {
-                if (!usb_absent_idle_reported) {
+        } else if (!connected) {
+            if (advertising && (restart_pending ||
+                                adv_battery_interval != decision.use_battery_adv_interval)) {
+                ble_config_stop_advertising();
+                advertising = false;
+            }
+
+            if (!advertising) {
+                int rc = ble_config_start_advertising(decision.use_battery_adv_interval,
+                                                      decision.mode,
+                                                      decision.remaining_ms);
+                if (rc != 0) {
                     portENTER_CRITICAL(&s_ble_lock);
-                    ble_config_set_status_locked("usb absent, ble idle");
+                    ble_config_set_status_locked("advertise retry pending");
                     portEXIT_CRITICAL(&s_ble_lock);
-                    ble_config_publish_state();
-                    usb_absent_idle_reported = true;
                 }
-                vTaskDelay(pdMS_TO_TICKS(BLE_CONFIG_BATTERY_TASK_INTERVAL_MS));
-            } else {
-                ble_config_publish_state();
-                vTaskDelay(pdMS_TO_TICKS(BLE_CONFIG_TASK_INTERVAL_MS));
-            }
-            continue;
-        }
-
-        usb_absent_idle_reported = false;
-        if (!connected && advertising && restart_pending) {
-            ble_config_stop_advertising();
-            advertising = false;
-        }
-
-        if (!connected && !advertising) {
-            int rc = ble_config_start_advertising();
-            if (rc != 0) {
-                portENTER_CRITICAL(&s_ble_lock);
-                ble_config_set_status_locked("advertise retry pending");
-                portEXIT_CRITICAL(&s_ble_lock);
             }
         }
 
         ble_config_publish_state();
-        vTaskDelay(pdMS_TO_TICKS(BLE_CONFIG_TASK_INTERVAL_MS));
+        if (decision.mode == BLE_KEEPALIVE_MODE_BATTERY_IDLE && !connected && !advertising) {
+            vTaskDelay(pdMS_TO_TICKS(BLE_CONFIG_BATTERY_TASK_INTERVAL_MS));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(BLE_CONFIG_TASK_INTERVAL_MS));
+        }
     }
 }
 
@@ -1216,6 +1402,12 @@ void ble_config_start(void)
     s_advertising = false;
     s_connected = false;
     s_adv_restart_pending = false;
+    s_adv_battery_interval = false;
+    s_boot_ready_valid = false;
+    s_boot_ready_ms = 0;
+    s_last_activity_ms = 0;
+    s_disconnect_grace_until_ms = 0;
+    s_suppress_disconnect_grace = false;
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     strlcpy(s_device_name, resolved_name, sizeof(s_device_name));
     ble_config_set_error_locked(NULL);

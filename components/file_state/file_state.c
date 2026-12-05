@@ -205,15 +205,19 @@ static esp_err_t recover_partial_file_locked(const char *part_path, bool *recove
                header[32] == 0 && header[33] == 1 && header[34] == 4 &&
                header[38] == 0xf9 && header[39] == 1 &&
                memcmp(header + 40, "fact", 4) == 0 && memcmp(header + 52, "data", 4) == 0;
-    bool pcm = wave && header[20] == 1 && header[21] == 0 && header[32] == 2 &&
-               header[33] == 0 && header[34] == 16 && memcmp(header + 36, "data", 4) == 0;
-    if (!ima && !pcm) {
+    bool pcm16 = wave && header[20] == 1 && header[21] == 0 && header[32] == 2 &&
+                 header[33] == 0 && header[34] == 16 && header[35] == 0 &&
+                 memcmp(header + 36, "data", 4) == 0;
+    bool pcm24 = wave && header[20] == 1 && header[21] == 0 && header[32] == 3 &&
+                 header[33] == 0 && header[34] == 24 && header[35] == 0 &&
+                 memcmp(header + 36, "data", 4) == 0;
+    if (!ima && !pcm16 && !pcm24) {
         fclose(file);
         ESP_LOGW(TAG, "Unrecognized partial WAV header in %s", part_path);
         return ESP_FAIL;
     }
     const uint32_t header_size = ima ? 60 : 44;
-    const uint32_t block_size = ima ? 256 : 2;
+    const uint32_t block_size = ima ? 256 : (pcm24 ? 3 : 2);
     uint64_t blocks = ((uint64_t)st.st_size - header_size) / block_size;
     if (blocks == 0) {
         fclose(file);

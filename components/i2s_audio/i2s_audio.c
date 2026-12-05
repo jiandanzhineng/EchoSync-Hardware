@@ -1,4 +1,5 @@
 #include "i2s_audio.h"
+#include "audio_dsp.h"
 #include "voice_gate.h"
 
 #include <errno.h>
@@ -38,17 +39,15 @@ static const char *TAG = "I2SAudio";
 #define AUDIO_WAV_SYNC_INTERVAL_MS 5000
 #define AUDIO_AUTO_START_RETRY_MS 2000
 #define AUDIO_TASK_STACK_SIZE 8192
-#define AUDIO_RING_BUFFER_SIZE (256 * 1024)
+#define AUDIO_RING_BUFFER_SIZE (384 * 1024)
 #define AUDIO_PRODUCER_TASK_STACK 4096
 #define AUDIO_PRODUCER_TASK_PRIO 6
 #define AUDIO_CONSUMER_TASK_STACK 8192
 #define AUDIO_CONSUMER_TASK_PRIO 4
-#define AUDIO_CONSUMER_READ_BUF_SIZE 4096
-#define AUDIO_HPF_CUTOFF_HZ 80.0
+#define AUDIO_CONSUMER_CHUNK_SAMPLES 1024U
 #define AUDIO_STARTUP_DISCARD_MS 500U
 #define AUDIO_STARTUP_DISCARD_SAMPLES \
     ((s_pcm_rate * AUDIO_STARTUP_DISCARD_MS) / 1000U)
-#define AUDIO_PI 3.14159265358979323846
 
 #if ECHO_FEATURE_I2S_AUDIO
 typedef struct {
@@ -67,15 +66,23 @@ typedef struct {
 } audio_recording_t;
 
 static uint32_t s_pcm_rate = AUDIO_I2S_SAMPLE_RATE_HZ;
+static uint16_t s_pcm_bits = AUDIO_WAV_BITS_PER_SAMPLE;
 static bool s_upload_window;
-static int16_t *s_history;
+static int32_t *s_history;
 static size_t s_history_pos, s_history_count;
-static int16_t s_frame[480];
+static int32_t s_frame[480];
+static int16_t s_vad_frame[480];
 static size_t s_frame_fill;
 static uint8_t s_current_profile;
 static i2s_chan_handle_t s_rx_chan;
 static int32_t s_i2s_read_buffer[AUDIO_READ_FRAME_COUNT];
-static int16_t s_pcm_write_buffer[AUDIO_READ_FRAME_COUNT];
+static int32_t s_pcm_write_buffer[AUDIO_READ_FRAME_COUNT];
+static int32_t s_consumer_samples[AUDIO_CONSUMER_CHUNK_SAMPLES];
+static uint8_t s_wav_pack_buf[AUDIO_CONSUMER_CHUNK_SAMPLES * 3U];
+static uint8_t s_ring_tail_bytes[sizeof(int32_t)];
+static size_t s_ring_tail_len;
+static audio_dsp_pipeline_t s_dsp;
+static audio_biquad_hpf_t s_vad_hpf;
 static portMUX_TYPE s_audio_control_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_stop_for_sleep_requested;
 static bool s_stopped_for_sleep = true;
@@ -85,14 +92,6 @@ static uint64_t s_clipped_samples;
 static uint16_t s_peak_level;
 static uint16_t s_average_level;
 static TickType_t s_last_sound_tick;
-static uint32_t s_profile_gain_q8 = 2U * AUDIO_GAIN_Q8_ONE;
-static double s_hpf_b0 = 1.0;
-static double s_hpf_b1;
-static double s_hpf_b2;
-static double s_hpf_a1;
-static double s_hpf_a2;
-static double s_hpf_z1;
-static double s_hpf_z2;
 static bool s_producer_reset_requested;
 static uint32_t s_startup_discard_remaining;
 
@@ -164,17 +163,19 @@ static void write_le32(uint8_t *dst, uint32_t value)
 
 static esp_err_t write_pcm_header(FILE *file, uint32_t bytes)
 {
+    const uint16_t bits = s_pcm_bits;
+    const uint16_t block_align = bits / 8U;
     uint8_t header[44] = {0};
     memcpy(header, "RIFF", 4);
     write_le32(header + 4, 36U + bytes);
     memcpy(header + 8, "WAVEfmt ", 8);
     write_le32(header + 16, 16);
     write_le16(header + 20, 1);
-    write_le16(header + 22, 1);
+    write_le16(header + 22, AUDIO_WAV_CHANNELS);
     write_le32(header + 24, s_pcm_rate);
-    write_le32(header + 28, s_pcm_rate * 2);
-    write_le16(header + 32, 2);
-    write_le16(header + 34, 16);
+    write_le32(header + 28, s_pcm_rate * block_align);
+    write_le16(header + 32, block_align);
+    write_le16(header + 34, bits);
     memcpy(header + 36, "data", 4);
     write_le32(header + 40, bytes);
     if (fseek(file, 0, SEEK_SET) || fwrite(header, 1, sizeof(header), file) != sizeof(header)) return ESP_FAIL;
@@ -198,74 +199,6 @@ static esp_err_t audio_sd_lock_with_retry(uint32_t max_wait_ms)
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-}
-
-static void audio_hpf_init_coeffs(uint32_t sample_rate_hz, double cutoff_hz)
-{
-    const double omega = tan(AUDIO_PI * cutoff_hz / (double)sample_rate_hz);
-    const double k = omega * omega;
-    const double sqrt2_omega = 1.4142135623730950488 * omega;
-    const double norm = 1.0 / (1.0 + sqrt2_omega + k);
-
-    s_hpf_b0 = norm;
-    s_hpf_b1 = -2.0 * norm;
-    s_hpf_b2 = norm;
-    s_hpf_a1 = 2.0 * (k - 1.0) * norm;
-    s_hpf_a2 = (1.0 - sqrt2_omega + k) * norm;
-}
-
-static int32_t audio_hpf_process_sample(int32_t raw_pcm)
-{
-    const double x = (double)raw_pcm;
-    const double y = s_hpf_b0 * x + s_hpf_z1;
-    s_hpf_z1 = s_hpf_b1 * x - s_hpf_a1 * y + s_hpf_z2;
-    s_hpf_z2 = s_hpf_b2 * x - s_hpf_a2 * y;
-
-    if (y > (double)INT16_MAX) {
-        return INT16_MAX;
-    }
-    if (y < (double)INT16_MIN) {
-        return INT16_MIN;
-    }
-    return (int32_t)(y >= 0.0 ? (y + 0.5) : (y - 0.5));
-}
-
-// Half-depth low shelf for voice. At 16 kHz the one-pole corner is ~340 Hz.
-static int32_t voice_shelf(int32_t pcm)
-{
-    static int32_t low_q8;
-    low_q8 += (pcm * 256 - low_q8) / 8;
-    return pcm - low_q8 / 512;
-}
-
-static int32_t inmp441_raw_pcm16(int32_t sample)
-{
-    return sample >> (AUDIO_I2S_READ_BITS_PER_SAMPLE - AUDIO_WAV_BITS_PER_SAMPLE);
-}
-
-static int16_t apply_pcm16_gain(int32_t pcm, uint32_t gain_q8, bool *clipped)
-{
-    const int64_t scaled = ((int64_t)pcm * gain_q8) / AUDIO_GAIN_Q8_ONE;
-
-    if (scaled > INT16_MAX) {
-        *clipped = true;
-        return INT16_MAX;
-    }
-    if (scaled < INT16_MIN) {
-        *clipped = true;
-        return INT16_MIN;
-    }
-
-    return (int16_t)scaled;
-}
-
-static uint32_t pcm16_abs_level(int16_t sample)
-{
-    if (sample == INT16_MIN) {
-        return AUDIO_LEVEL_FULL_SCALE;
-    }
-
-    return (uint32_t)(sample < 0 ? -sample : sample);
 }
 
 static uint16_t smoothed_average_level(uint16_t current_level, uint32_t chunk_average_level)
@@ -371,24 +304,31 @@ static esp_err_t configure_i2s(void)
 
 static esp_err_t select_pcm_profile(void)
 {
-    uint8_t profile = config_store_pcm_profile();
-    uint32_t rate = profile <= 2 ? 16000U : 24000U;
-    uint32_t gain = (profile % 2 ? 2U : 3U) * AUDIO_GAIN_Q8_ONE;
-    if (s_pcm_rate != rate) {
-        i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(rate);
+    const uint8_t profile = config_store_pcm_profile();
+    const audio_pcm_profile_spec_t spec = audio_dsp_get_profile_spec(profile);
+    if (s_pcm_rate != spec.sample_rate_hz) {
+        i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(spec.sample_rate_hz);
         esp_err_t err = i2s_channel_reconfig_std_clock(s_rx_chan, &clk);
         if (err != ESP_OK) return err;
-        s_pcm_rate = rate;
-        audio_hpf_init_coeffs(rate, AUDIO_HPF_CUTOFF_HZ);
+        s_pcm_rate = spec.sample_rate_hz;
     }
-    app_state_update_audio_config(true, rate, 16, 1, "");
-    s_current_profile = profile;
-    s_profile_gain_q8 = gain;
-    app_state_update_audio_gain(gain);
+    audio_dsp_init(&s_dsp, spec.profile);
+    audio_biquad_hpf_init(&s_vad_hpf, spec.sample_rate_hz, AUDIO_DSP_HPF_VOICE_CUTOFF_HZ);
+    s_pcm_bits = spec.bits_per_sample;
+    s_current_profile = spec.profile;
+
+    app_state_update_audio_config(true, spec.sample_rate_hz, spec.bits_per_sample,
+                                  AUDIO_WAV_CHANNELS, "");
+    app_state_update_audio_gain(spec.gain_q8);
     app_state_update_agc_enabled(0);
     app_state_update_agc_gain(AUDIO_GAIN_Q8_ONE);
-    ESP_LOGI(TAG, "PCM profile %u: %lu Hz, gain %lux, AGC off", profile, (unsigned long)rate,
-             (unsigned long)(gain / AUDIO_GAIN_Q8_ONE));
+    ESP_LOGI(TAG, "PCM profile %u: %lu Hz, %u-bit, gain %lux, HPF %.0f Hz, %s",
+             (unsigned)spec.profile,
+             (unsigned long)spec.sample_rate_hz,
+             (unsigned)spec.bits_per_sample,
+             (unsigned long)(spec.gain_q8 / AUDIO_GAIN_Q8_ONE),
+             spec.hpf_cutoff_hz,
+             spec.is_raw_24bit ? "raw postprocess" : "soft-limited voice");
     return ESP_OK;
 }
 
@@ -506,6 +446,54 @@ static esp_err_t open_segment(audio_recording_t *recording)
     return ESP_OK;
 }
 
+static size_t ring_recv_samples(int32_t *dst, size_t max_samples, TickType_t wait_ticks)
+{
+    if (!dst || max_samples == 0) {
+        return 0;
+    }
+
+    uint8_t *dst_bytes = (uint8_t *)dst;
+    size_t offset = 0;
+    if (s_ring_tail_len > 0) {
+        memcpy(dst_bytes, s_ring_tail_bytes, s_ring_tail_len);
+        offset = s_ring_tail_len;
+        s_ring_tail_len = 0;
+    }
+
+    const size_t max_read_bytes = max_samples * sizeof(int32_t) - offset;
+    const size_t received = xStreamBufferReceive(s_ring_buf, dst_bytes + offset,
+                                                 max_read_bytes, wait_ticks);
+    const size_t total = offset + received;
+    const size_t rem = total % sizeof(int32_t);
+    if (rem > 0) {
+        memcpy(s_ring_tail_bytes, dst_bytes + total - rem, rem);
+        s_ring_tail_len = rem;
+    }
+    return total / sizeof(int32_t);
+}
+
+static esp_err_t write_packed_samples_locked(audio_recording_t *recording,
+                                             const int32_t *samples,
+                                             size_t sample_count)
+{
+    size_t offset = 0;
+    while (offset < sample_count) {
+        size_t chunk = sample_count - offset;
+        if (chunk > AUDIO_CONSUMER_CHUNK_SAMPLES) {
+            chunk = AUDIO_CONSUMER_CHUNK_SAMPLES;
+        }
+        const size_t bytes = audio_dsp_pack_samples(samples + offset, chunk,
+                                                    s_pcm_bits, s_wav_pack_buf);
+        const size_t written = fwrite(s_wav_pack_buf, 1, bytes, recording->file);
+        recording->data_bytes += written;
+        if (written != bytes) {
+            return ESP_FAIL;
+        }
+        offset += chunk;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t start_recording(audio_recording_t *recording)
 {
     memset(recording, 0, sizeof(*recording));
@@ -514,9 +502,14 @@ static esp_err_t start_recording(audio_recording_t *recording)
     if (err != ESP_OK) return err;
     s_frame_fill = s_history_pos = s_history_count = 0;
     if (recording->gated) {
-        if (!s_history) s_history = heap_caps_malloc(24000 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_history) {
+            s_history = heap_caps_malloc(24000 * sizeof(int32_t),
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
         if (!s_history || !voice_gate_reset(s_pcm_rate)) return ESP_ERR_NO_MEM;
-        ESP_LOGI(TAG, "Voice-only listening at %lu Hz", (unsigned long)s_pcm_rate);
+        audio_biquad_hpf_reset(&s_vad_hpf);
+        ESP_LOGI(TAG, "Voice-only listening at %lu Hz (%u-bit)",
+                 (unsigned long)s_pcm_rate, (unsigned)s_pcm_bits);
     }
     err = i2s_channel_enable(s_rx_chan);
     if (err != ESP_OK) {
@@ -525,6 +518,7 @@ static esp_err_t start_recording(audio_recording_t *recording)
     }
     recording->active = true;
     xStreamBufferReset(s_ring_buf);
+    s_ring_tail_len = 0;
     portENTER_CRITICAL(&s_audio_control_lock);
     s_clipped_samples = 0;
     s_peak_level = 0;
@@ -562,15 +556,12 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
         return;
     }
     esp_err_t write_err = ESP_OK;
-    int16_t tail[512];
-    size_t bytes;
-    while ((bytes = xStreamBufferReceive(s_ring_buf, tail, sizeof(tail), 0)) != 0) {
+    size_t tail_samples;
+    while ((tail_samples = ring_recv_samples(s_consumer_samples, AUDIO_CONSUMER_CHUNK_SAMPLES, 0)) != 0) {
         if (write_err != ESP_OK) continue;
         write_err = audio_sd_lock_with_retry(AUDIO_SD_LOCK_STOP_WAIT_MS);
         if (write_err == ESP_OK) {
-            size_t written = fwrite(tail, 1, bytes, recording->file);
-            recording->data_bytes += written;
-            if (written != bytes) write_err = ESP_FAIL;
+            write_err = write_packed_samples_locked(recording, s_consumer_samples, tail_samples);
             sd_card_unlock();
         }
     }
@@ -631,9 +622,10 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
         portEXIT_CRITICAL(&s_audio_control_lock);
     }
 
-    ESP_LOGI(TAG, "Recording stopped: %s, %" PRIu64 " bytes PCM, %" PRIu64 " clipped samples",
+    ESP_LOGI(TAG, "Recording stopped: %s, %" PRIu64 " bytes PCM (%u-bit), %" PRIu64 " overload samples",
              clean_stop && file_state_err == ESP_OK ? recording->ready_path : recording->part_path,
              recording->data_bytes,
+             (unsigned)s_pcm_bits,
              recording->clipped_samples);
     set_stopped_for_sleep(should_stop_for_sleep());
     log_audio_task_stack_watermark("recording stop");
@@ -695,8 +687,7 @@ static void i2s_audio_producer_task(void *arg)
         }
         portEXIT_CRITICAL(&s_audio_control_lock);
         if (do_reset) {
-            s_hpf_z1 = 0.0;
-            s_hpf_z2 = 0.0;
+            audio_dsp_reset(&s_dsp);
             s_startup_discard_remaining = AUDIO_STARTUP_DISCARD_SAMPLES;
         }
 
@@ -720,23 +711,21 @@ static void i2s_audio_producer_task(void *arg)
         size_t out_samples = 0;
 
         for (size_t i = 0; i < samples_read; i++) {
-            const int32_t raw_pcm = inmp441_raw_pcm16(s_i2s_read_buffer[i]);
-            const int32_t filtered_pcm = voice_shelf(audio_hpf_process_sample(raw_pcm));
+            bool overloaded = false;
+            uint32_t level = 0;
+            const int32_t out_sample =
+                audio_dsp_process_sample(&s_dsp, s_i2s_read_buffer[i], &overloaded, &level);
             if (s_startup_discard_remaining > 0) {
                 s_startup_discard_remaining--;
                 continue;
             }
 
-            bool clipped = false;
-            const int16_t out_sample = apply_pcm16_gain(filtered_pcm, s_profile_gain_q8, &clipped);
             s_pcm_write_buffer[out_samples++] = out_sample;
-
-            uint32_t level = pcm16_abs_level(out_sample);
             if (level > chunk_peak_level) {
                 chunk_peak_level = level;
             }
             chunk_level_sum += level;
-            if (clipped) {
+            if (overloaded) {
                 portENTER_CRITICAL(&s_audio_control_lock);
                 s_clipped_samples++;
                 portEXIT_CRITICAL(&s_audio_control_lock);
@@ -754,8 +743,10 @@ static void i2s_audio_producer_task(void *arg)
         s_average_level = smoothed_average_level(s_average_level, chunk_average_level);
 
         const TickType_t now = xTaskGetTickCount();
-        const bool sound_triggered = chunk_average_level >= AUDIO_SOUND_DETECT_THRESHOLD_LEVEL ||
-                                     chunk_peak_level >= AUDIO_SOUND_DETECT_PEAK_THRESHOLD_LEVEL;
+        const uint32_t detect_scale = s_dsp.spec.is_raw_24bit ? 3U : 1U;
+        const bool sound_triggered =
+            (chunk_average_level * detect_scale) >= AUDIO_SOUND_DETECT_THRESHOLD_LEVEL ||
+            (chunk_peak_level * detect_scale) >= AUDIO_SOUND_DETECT_PEAK_THRESHOLD_LEVEL;
         if (sound_triggered) {
             s_last_sound_tick = now;
         }
@@ -770,15 +761,17 @@ static void i2s_audio_producer_task(void *arg)
     }
 }
 
-static void write_samples(audio_recording_t *recording, const int16_t *pcm, size_t received)
+static void write_samples(audio_recording_t *recording, const int32_t *samples, size_t sample_count)
 {
+    if (sample_count == 0) {
+        return;
+    }
+
     const TickType_t now = xTaskGetTickCount();
     const bool sync = now - recording->last_sync_tick >= pdMS_TO_TICKS(AUDIO_WAV_SYNC_INTERVAL_MS);
     esp_err_t err = audio_sd_lock_with_retry(AUDIO_SD_LOCK_MAX_WAIT_MS);
     if (err == ESP_OK) {
-        size_t written = fwrite(pcm, 1, received, recording->file);
-        recording->data_bytes += written;
-        if (written != received) err = ESP_FAIL;
+        err = write_packed_samples_locked(recording, samples, sample_count);
         if (err == ESP_OK && sync) err = sync_open_wav_file_locked(recording->file, (uint32_t)recording->data_bytes);
         sd_card_unlock();
     }
@@ -812,33 +805,43 @@ static void write_samples(audio_recording_t *recording, const int16_t *pcm, size
 
 static void drain_and_write_chunk(audio_recording_t *recording)
 {
-    int16_t local_buf[AUDIO_CONSUMER_READ_BUF_SIZE / sizeof(int16_t)];
-    size_t received = xStreamBufferReceive(s_ring_buf, local_buf, sizeof(local_buf),
-                                           pdMS_TO_TICKS(100));
-    if (received == 0 || received % sizeof(int16_t) != 0) {
+    size_t received_samples = ring_recv_samples(s_consumer_samples, AUDIO_CONSUMER_CHUNK_SAMPLES,
+                                                pdMS_TO_TICKS(100));
+    if (received_samples == 0) {
         return;
     }
 
-    write_samples(recording, local_buf, received);
+    write_samples(recording, s_consumer_samples, received_samples);
 }
 
 static void consume_voice_frame(audio_recording_t *recording)
 {
     const size_t samples = s_pcm_rate / 50;
-    size_t bytes = xStreamBufferReceive(s_ring_buf, s_frame + s_frame_fill,
-                                        (samples - s_frame_fill) * sizeof(int16_t), pdMS_TO_TICKS(100));
-    s_frame_fill += bytes / sizeof(int16_t);
+    size_t got = ring_recv_samples(s_frame + s_frame_fill, samples - s_frame_fill,
+                                   pdMS_TO_TICKS(100));
+    s_frame_fill += got;
     if (s_frame_fill != samples) return;
     s_frame_fill = 0;
-    bool trigger = voice_gate_update(s_frame);
+
+    if (s_pcm_bits == 24U) {
+        for (size_t i = 0; i < samples; i++) {
+            s_vad_frame[i] = audio_dsp_raw24_to_vad_pcm16(&s_vad_hpf, s_frame[i]);
+        }
+    } else {
+        for (size_t i = 0; i < samples; i++) {
+            s_vad_frame[i] = (int16_t)s_frame[i];
+        }
+    }
+
+    bool trigger = voice_gate_update(s_vad_frame);
     if (recording->file) {
-        write_samples(recording, s_frame, samples * sizeof(int16_t));
+        write_samples(recording, s_frame, samples);
         if (recording->active && voice_gate_finished()) finish_segment(recording);
         return;
     }
 
     // The one-second history is exactly 50 frames, so a frame never straddles its end.
-    memcpy(s_history + s_history_pos, s_frame, samples * sizeof(int16_t));
+    memcpy(s_history + s_history_pos, s_frame, samples * sizeof(int32_t));
     s_history_pos = (s_history_pos + samples) % s_pcm_rate;
     if (s_history_count < s_pcm_rate) s_history_count += samples;
     if (!trigger) return;
@@ -849,9 +852,9 @@ static void consume_voice_frame(audio_recording_t *recording)
     size_t oldest = (s_history_pos + s_pcm_rate - s_history_count) % s_pcm_rate;
     size_t first = s_pcm_rate - oldest;
     if (first > s_history_count) first = s_history_count;
-    write_samples(recording, s_history + oldest, first * sizeof(int16_t));
+    write_samples(recording, s_history + oldest, first);
     if (recording->active && first < s_history_count) {
-        write_samples(recording, s_history, (s_history_count - first) * sizeof(int16_t));
+        write_samples(recording, s_history, s_history_count - first);
     }
     ESP_LOGI(TAG, "Voice trigger, %u ms pre-roll", (unsigned)(s_history_count * 1000 / s_pcm_rate));
 }
@@ -934,7 +937,8 @@ void i2s_audio_start(void)
 #if ECHO_FEATURE_I2S_AUDIO
     app_state_update_audio_config(false, AUDIO_I2S_SAMPLE_RATE_HZ, AUDIO_WAV_BITS_PER_SAMPLE,
                                   AUDIO_WAV_CHANNELS, "initializing");
-    audio_hpf_init_coeffs(AUDIO_I2S_SAMPLE_RATE_HZ, AUDIO_HPF_CUTOFF_HZ);
+    audio_dsp_init(&s_dsp, CONFIG_STORE_PCM_PROFILE_MIN);
+    audio_biquad_hpf_init(&s_vad_hpf, AUDIO_I2S_SAMPLE_RATE_HZ, AUDIO_DSP_HPF_VOICE_CUTOFF_HZ);
 
     esp_err_t err = configure_i2s();
     if (err != ESP_OK) {
@@ -949,12 +953,12 @@ void i2s_audio_start(void)
     StaticStreamBuffer_t *ring_buf_ctrl = heap_caps_malloc(sizeof(StaticStreamBuffer_t),
                                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (ring_buf_storage && ring_buf_ctrl) {
-        s_ring_buf = xStreamBufferCreateStatic(AUDIO_RING_BUFFER_SIZE, 1,
+        s_ring_buf = xStreamBufferCreateStatic(AUDIO_RING_BUFFER_SIZE, sizeof(int32_t),
                                                 ring_buf_storage, ring_buf_ctrl);
     }
     if (!s_ring_buf) {
         ESP_LOGE(TAG, "Failed to create PSRAM ring buffer, falling back");
-        s_ring_buf = xStreamBufferCreate(AUDIO_RING_BUFFER_SIZE, 1);
+        s_ring_buf = xStreamBufferCreate(AUDIO_RING_BUFFER_SIZE, sizeof(int32_t));
     }
     if (!s_ring_buf) {
         ESP_LOGE(TAG, "Failed to create ring buffer");

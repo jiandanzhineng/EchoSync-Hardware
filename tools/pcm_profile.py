@@ -5,7 +5,14 @@ from bleak import BleakClient, BleakScanner
 
 PROFILE_UUID = '10cd0010-8a31-4a60-9188-42f47f55ae10'
 VOICE_UUID = "10cd0011-8a31-4a60-9188-42f47f55ae10"
-PROFILES = {1:'16 kHz / 2x', 2:'16 kHz / 3x', 3:'24 kHz / 2x', 4:'24 kHz / 3x'}
+PROFILES = {
+    1: '16 kHz / 16-bit / 2x (soft-limited)',
+    2: '16 kHz / 16-bit / 3x (soft-limited)',
+    3: '24 kHz / 16-bit / 2x (soft-limited)',
+    4: '24 kHz / 16-bit / 3x (soft-limited)',
+    5: '16 kHz / 24-bit / 1x (raw postprocess)',
+    6: '24 kHz / 24-bit / 1x (raw postprocess)',
+}
 
 async def select(profile=None, address=None, voice_only=None):
     devices = await BleakScanner.discover(timeout=3)
