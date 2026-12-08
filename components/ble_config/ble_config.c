@@ -321,7 +321,8 @@ static int ble_config_read_text(struct os_mbuf *om, char *out, size_t out_size)
     return 0;
 }
 
-static int ble_config_read_optional_text(struct os_mbuf *om, char *out, size_t out_size)
+static int ble_config_read_optional_string(struct os_mbuf *om, char *out,
+                                           size_t out_size, bool trim)
 {
     uint16_t out_len = 0;
     uint16_t om_len = OS_MBUF_PKTLEN(om);
@@ -335,9 +336,17 @@ static int ble_config_read_optional_text(struct os_mbuf *om, char *out, size_t o
         return BLE_ATT_ERR_UNLIKELY;
     }
 
+    if (memchr(out, '\0', out_len) != NULL) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
     out[out_len] = '\0';
-    ble_config_trim_string(out);
+    if (trim) ble_config_trim_string(out);
     return 0;
+}
+
+static int ble_config_read_optional_text(struct os_mbuf *om, char *out, size_t out_size)
+{
+    return ble_config_read_optional_string(om, out, out_size, true);
 }
 
 static int ble_config_append_text(struct os_mbuf *om, const char *text)
@@ -617,8 +626,7 @@ static int ble_config_access(uint16_t conn_handle, uint16_t attr_handle,
             if (status.wifi_sta_ip[0] != '\0') {
                 return ble_config_append_text(ctxt->om, status.wifi_sta_ip);
             }
-            return ble_config_append_text(ctxt->om,
-                                          status.wifi_ap_active ? "192.168.4.1" : "0.0.0.0");
+            return ble_config_append_text(ctxt->om, "0.0.0.0");
         }
         case BLE_CFG_CHAR_STATUS: {
             bool ready = false;
@@ -870,7 +878,7 @@ static int ble_config_access(uint16_t conn_handle, uint16_t attr_handle,
 
         case BLE_CFG_CHAR_WIFI_PASSWORD: {
             char wifi_password[CONFIG_STORE_WIFI_PASSWORD_MAX_LEN];
-            rc = ble_config_read_optional_text(ctxt->om, wifi_password, sizeof(wifi_password));
+            rc = ble_config_read_optional_string(ctxt->om, wifi_password, sizeof(wifi_password), false);
             if (rc != 0) {
                 return rc;
             }

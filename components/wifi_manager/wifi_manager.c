@@ -12,7 +12,6 @@
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_log.h"
-#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_wifi.h"
@@ -31,14 +30,9 @@ static const char *TAG = "WiFiManager";
 #define WIFI_MANAGER_SNTP_RETRY_INTERVAL_MS 30000
 #define WIFI_MANAGER_TASK_STACK_SIZE 6144
 #define WIFI_MANAGER_SNTP_TASK_STACK_SIZE 4096
-#define WIFI_MANAGER_STA_ONLY_EXPERIMENT 0
-#define WIFI_MANAGER_BATTERY_DEBUG 0
 
 static portMUX_TYPE s_wifi_lock = portMUX_INITIALIZER_UNLOCKED;
-static esp_netif_t *s_ap_netif;
-static esp_netif_t *s_sta_netif;
 static bool s_wifi_started;
-static bool s_ap_active;
 static bool s_sta_configured;
 static bool s_sta_connecting;
 static bool s_sta_connected;
@@ -54,7 +48,6 @@ static char s_last_error[64];
 
 static void wifi_manager_publish_state(void)
 {
-    bool ap_active = false;
     bool sta_configured = false;
     bool sta_connecting = false;
     bool sta_connected = false;
@@ -68,7 +61,6 @@ static void wifi_manager_publish_state(void)
     uint8_t channel = 0;
 
     portENTER_CRITICAL(&s_wifi_lock);
-    ap_active = s_ap_active;
     sta_configured = s_sta_configured;
     sta_connecting = s_sta_connecting;
     sta_connected = s_sta_connected;
@@ -88,7 +80,7 @@ static void wifi_manager_publish_state(void)
         }
     }
 
-    app_state_update_wifi(ap_active, sta_configured, sta_connecting,
+    app_state_update_wifi(false, sta_configured, sta_connecting,
                           sta_connected, sntp_syncing, time_synced,
                           ssid, ip, last_error[0] != '\0' ? last_error : NULL,
                           ap_info_valid, rssi_dbm, channel);
@@ -99,14 +91,9 @@ static void wifi_manager_set_error_locked(const char *last_error)
     strlcpy(s_last_error, last_error ? last_error : "", sizeof(s_last_error));
 }
 
-static bool wifi_manager_sta_only_mode_enabled(bool sta_configured)
-{
-    return WIFI_MANAGER_STA_ONLY_EXPERIMENT && sta_configured;
-}
-
 static bool wifi_manager_sta_runtime_active_locked(void)
 {
-    return s_wifi_started && (s_ap_active || s_sta_configured);
+    return s_wifi_started && s_sta_configured;
 }
 
 static void wifi_manager_set_config_snapshot(const echo_config_t *config)
@@ -193,18 +180,6 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
     (void)arg;
-
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STACONNECTED) {
-        wifi_event_ap_staconnected_t *event = (wifi_event_ap_staconnected_t *)event_data;
-        ESP_LOGI(TAG, "SoftAP station " MACSTR " joined, AID=%d", MAC2STR(event->mac), event->aid);
-        return;
-    }
-
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STADISCONNECTED) {
-        wifi_event_ap_stadisconnected_t *event = (wifi_event_ap_stadisconnected_t *)event_data;
-        ESP_LOGI(TAG, "SoftAP station " MACSTR " left, AID=%d", MAC2STR(event->mac), event->aid);
-        return;
-    }
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *event = (wifi_event_sta_disconnected_t *)event_data;
@@ -320,7 +295,6 @@ static bool wifi_manager_stop_runtime(void)
 
     portENTER_CRITICAL(&s_wifi_lock);
     s_wifi_started = false;
-    s_ap_active = false;
     s_sta_connecting = false;
     s_sta_connected = false;
     s_sntp_syncing = false;
@@ -333,60 +307,6 @@ static bool wifi_manager_stop_runtime(void)
     wifi_manager_publish_state();
     return true;
 }
-
-#if WIFI_MANAGER_BATTERY_DEBUG
-static void wifi_manager_enter_battery_mode(void)
-{
-
-    if (s_wifi_started) {
-        esp_err_t err = esp_wifi_disconnect();
-        if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED && err != ESP_ERR_WIFI_CONN) {
-            ESP_LOGW(TAG, "Failed to disconnect STA in battery mode: %s", esp_err_to_name(err));
-        }
-
-        err = esp_wifi_set_mode(WIFI_MODE_AP);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Failed to switch to AP-only mode: %s", esp_err_to_name(err));
-        }
-    } else {
-        wifi_config_t ap_config = {0};
-        strlcpy((char *)ap_config.ap.ssid, WEB_AP_SSID, sizeof(ap_config.ap.ssid));
-        strlcpy((char *)ap_config.ap.password, WEB_AP_PASSWORD, sizeof(ap_config.ap.password));
-        ap_config.ap.ssid_len = strlen(WEB_AP_SSID);
-        ap_config.ap.channel = WEB_AP_CHANNEL;
-        ap_config.ap.max_connection = WEB_AP_MAX_CONN;
-        ap_config.ap.authmode = strlen(WEB_AP_PASSWORD) == 0 ?
-                                WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-        ap_config.ap.pmf_cfg.required = false;
-
-        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
-        ESP_ERROR_CHECK(esp_wifi_start());
-        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-        esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
-        esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-
-        ESP_LOGI(TAG, "SoftAP started (cold boot), SSID=%s, IP=192.168.4.1",
-                 WEB_AP_SSID);
-    }
-
-    portENTER_CRITICAL(&s_wifi_lock);
-    s_wifi_started = true;
-    s_ap_active = true;
-    s_sta_connecting = false;
-    s_sta_connected = false;
-    s_sntp_syncing = false;
-    s_time_synced = false;
-    s_next_retry_tick = 0;
-    s_next_sntp_retry_tick = 0;
-    s_sta_ip[0] = '\0';
-    wifi_manager_set_error_locked(NULL);
-    portEXIT_CRITICAL(&s_wifi_lock);
-    wifi_manager_publish_state();
-
-    ESP_LOGI(TAG, "Battery debug mode: SoftAP alive, STA/BLE off");
-}
-#endif
 
 static esp_err_t wifi_manager_apply_config(bool usb_present)
 {
@@ -403,38 +323,27 @@ static esp_err_t wifi_manager_apply_config(bool usb_present)
         return ESP_OK;
     }
 
-    wifi_config_t ap_config = {0};
-    strlcpy((char *)ap_config.ap.ssid, WEB_AP_SSID, sizeof(ap_config.ap.ssid));
-    strlcpy((char *)ap_config.ap.password, WEB_AP_PASSWORD, sizeof(ap_config.ap.password));
-    ap_config.ap.ssid_len = strlen(WEB_AP_SSID);
-    ap_config.ap.channel = WEB_AP_CHANNEL;
-    ap_config.ap.max_connection = WEB_AP_MAX_CONN;
-    ap_config.ap.authmode = strlen(WEB_AP_PASSWORD) == 0 ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-    ap_config.ap.pmf_cfg.required = false;
-
-    const bool sta_configured = wifi_manager_has_sta_credentials(&config);
-    wifi_mode_t mode = sta_configured ? WIFI_MODE_APSTA : WIFI_MODE_AP;
+    // BLE provisions the SSID. With no credentials, leave the radio stopped.
+    if (!wifi_manager_has_sta_credentials(&config)) {
+        if (s_wifi_started && !wifi_manager_stop_runtime()) return ESP_FAIL;
+        wifi_manager_publish_state();
+        return ESP_OK;
+    }
 
     esp_err_t err = esp_wifi_disconnect();
     if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED && err != ESP_ERR_WIFI_CONN) {
         ESP_LOGW(TAG, "Disconnect before reconfigure returned: %s", esp_err_to_name(err));
     }
-    const bool sta_only = wifi_manager_sta_only_mode_enabled(sta_configured);
-    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(sta_only ? WIFI_MODE_STA : mode), TAG, "Failed to set WiFi mode");
-    if (!sta_only) {
-        ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap_config), TAG, "Failed to configure SoftAP");
-    }
-
-    if (sta_configured) {
-        wifi_config_t sta_config = {0};
-        strlcpy((char *)sta_config.sta.ssid, config.wifi_ssid, sizeof(sta_config.sta.ssid));
-        strlcpy((char *)sta_config.sta.password, config.wifi_password, sizeof(sta_config.sta.password));
-        sta_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
-        sta_config.sta.pmf_cfg.capable = true;
-        sta_config.sta.pmf_cfg.required = false;
-        ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &sta_config),
-                            TAG, "Failed to configure STA");
-    }
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "Failed to set STA mode");
+    wifi_config_t sta_config = {0};
+    strlcpy((char *)sta_config.sta.ssid, config.wifi_ssid, sizeof(sta_config.sta.ssid));
+    // ESP-IDF also accepts a 64-byte hexadecimal PSK, without a trailing NUL.
+    memcpy(sta_config.sta.password, config.wifi_password, sizeof(sta_config.sta.password));
+    sta_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    sta_config.sta.pmf_cfg.capable = true;
+    sta_config.sta.pmf_cfg.required = false;
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &sta_config),
+                        TAG, "Failed to configure STA");
 
     portENTER_CRITICAL(&s_wifi_lock);
     s_sta_connecting = false;
@@ -444,35 +353,20 @@ static esp_err_t wifi_manager_apply_config(bool usb_present)
     s_sta_ip[0] = '\0';
     s_next_retry_tick = 0;
     s_next_sntp_retry_tick = 0;
-    s_ap_active = !sta_only;
     wifi_manager_set_error_locked(NULL);
     portEXIT_CRITICAL(&s_wifi_lock);
 
     if (!s_wifi_started) {
         ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Failed to start WiFi");
         ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "Failed to disable WiFi power save");
-        esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
-        esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
         portENTER_CRITICAL(&s_wifi_lock);
         s_wifi_started = true;
         portEXIT_CRITICAL(&s_wifi_lock);
-        ESP_LOGI(TAG, "WiFi power save disabled for upload throughput experiments");
-        if (sta_only) {
-            ESP_LOGI(TAG, "STA-only experiment enabled; SoftAP disabled and automatic upload remains autonomous");
-        } else {
-            ESP_LOGI(TAG, "SoftAP started, SSID=%s, password=%s, IP=192.168.4.1",
-                     WEB_AP_SSID, WEB_AP_PASSWORD);
-        }
+        ESP_LOGI(TAG, "WiFi started in station-only mode; provisioning via BLE");
     }
 
     wifi_manager_publish_state();
-
-    if (sta_configured) {
-        return wifi_manager_try_connect();
-    }
-
-    ESP_LOGI(TAG, "STA credentials are not configured; keeping debug SoftAP only");
-    return ESP_OK;
+    return wifi_manager_try_connect();
 }
 
 static void wifi_manager_sntp_task(void *arg)
@@ -629,13 +523,6 @@ static void wifi_manager_task(void *arg)
         portEXIT_CRITICAL(&s_wifi_lock);
 
         if (!usb_present) {
-#if WIFI_MANAGER_BATTERY_DEBUG
-            if (last_usb_present || !wifi_started) {
-                wifi_manager_enter_battery_mode();
-            } else if (reload_requested) {
-                wifi_manager_apply_config(false);
-            }
-#else
             if (last_usb_present || wifi_started) {
                 ESP_LOGI(TAG, "USB absent, stopping WiFi runtime");
                 wifi_manager_stop_runtime();
@@ -644,7 +531,6 @@ static void wifi_manager_task(void *arg)
                 wifi_manager_apply_config(false);
                 battery_idle_synced = true;
             }
-#endif
             last_usb_present = false;
             vTaskDelay(pdMS_TO_TICKS(WIFI_MANAGER_BATTERY_TASK_INTERVAL_MS));
             continue;
@@ -708,10 +594,7 @@ void wifi_manager_start(void)
         ESP_ERROR_CHECK(err);
     }
 
-    s_ap_netif = esp_netif_create_default_wifi_ap();
-    s_sta_netif = esp_netif_create_default_wifi_sta();
-    (void)s_ap_netif;
-    (void)s_sta_netif;
+    esp_netif_create_default_wifi_sta();
 
     wifi_init_config_t wifi_init_config = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&wifi_init_config));

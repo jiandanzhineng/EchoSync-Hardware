@@ -118,7 +118,7 @@ pre{background:#f8fafd;border:1px solid #e2e8f0;border-radius:6px;padding:12px 1
   <td class="uuid">10cd0008-8a31-4a60-9188-42f47f55ae10</td>
   <td><span class="badge badge-r">R</span> <span class="badge badge-w">W</span></td>
   <td>Text</td>
-  <td>WiFi 密码，0~64 字节；允许读取当前保存值；写空字符串会清空密码；写入后触发 WiFi 重新加载配置</td>
+  <td>WiFi 密码，0~64 字节，保留首尾空白；允许读取当前保存值；写空字符串会清空密码；写入后触发 WiFi 重新加载配置</td>
 </tr>
 <tr>
   <td class="mono">0009</td><td>WebDAV URL</td>
@@ -160,7 +160,7 @@ pre{background:#f8fafd;border:1px solid #e2e8f0;border-radius:6px;padding:12px 1
   <td class="uuid">10cd000f-8a31-4a60-9188-42f47f55ae10</td>
   <td><span class="badge badge-r">R</span></td>
   <td>Text</td>
-  <td>当前设备 IP；STA 已联网时返回 STA IP，未联网但 SoftAP 开启时返回 <span class="mono">192.168.4.1</span>，无可用 IP 时返回 <span class="mono">0.0.0.0</span></td>
+  <td>当前设备 IP；STA 已联网时返回 STA IP，无可用 IP 时返回 <span class="mono">0.0.0.0</span></td>
 </tr>
 </tbody>
 </table>
@@ -187,7 +187,7 @@ Device IP:        10cd000f-8a31-4a60-9188-42f47f55ae10</pre>
 <h2>数据格式</h2>
 <ul>
   <li>所有字段都使用 TEXT / UTF-8 字符串写入。</li>
-  <li>固件会裁剪首尾空白；数值字段必须写十进制 ASCII 字符串。</li>
+  <li>固件会裁剪首尾空白（WiFi Password 除外）；数值字段必须写十进制 ASCII 字符串。</li>
   <li>nRF Connect 中选择 TEXT，不选择 BYTE ARRAY (HEX)。</li>
   <li>写 4 字节 little-endian 数值会被当前固件按文本解析并拒绝。</li>
 </ul>

@@ -182,7 +182,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "function formatMs(ms){return formatDuration((ms||0)/1000);}"
         "function syncText(d){return d.audio_last_sync_age_ms?(formatMs(d.audio_last_sync_age_ms)+'前已同步'):(d.audio_recording?'刚启动':'暂无同步记录');}"
         "function bleModeText(d){if(!d.ble_enabled){return '已禁用';}if(d.ble_connected){return '已连接';}if(d.ble_advertising){return '广播中';}if(d.ble_ready){return d.usb_present?'空闲':'等待 USB';}return '未就绪';}"
-        "function wifiModeText(d){if(!d.wifi_enabled){return '已禁用';}if(!d.usb_present&&!d.wifi_ap_active){return '等待 USB';}if(d.wifi_sta_connected){return 'STA 已连接';}if(d.wifi_sta_connecting){return '连接中';}if(d.wifi_ap_active){return d.wifi_sta_configured?'热点运行中（STA 空闲）':'仅热点运行';}return '已停止';}"
+        "function wifiModeText(d){if(!d.wifi_enabled){return '已禁用';}if(!d.usb_present){return '等待 USB';}if(d.wifi_sta_connected){return 'STA 已连接';}if(d.wifi_sta_connecting){return '连接中';}return d.wifi_sta_configured?'未连接':'等待蓝牙配网';}"
         "function alertTexts(d){const out=[];if(d.battery_low){out.push('电池：低电压保护已触发');}if(d.sleep_pending){out.push('休眠：'+(d.sleep_reason||'准备中'));}if(d.audio_last_error){out.push('音频：'+d.audio_last_error);}if(d.sd_inserted&&!d.sd_mounted&&d.sd_last_error){out.push('SD 卡：'+d.sd_last_error);}if(!d.rtc_ready&&d.rtc_last_error){out.push('RTC：'+d.rtc_last_error);}if(d.ble_enabled&&d.usb_present&&d.ble_last_error){out.push('BLE：'+d.ble_last_error);}if(d.wifi_enabled&&d.usb_present&&d.wifi_last_error){out.push('WiFi：'+d.wifi_last_error);}if(d.file_last_error&&d.file_last_error.indexOf('failed')>=0){out.push('文件：'+d.file_last_error);}return out;}"
         "async function refresh(){"
         "try{"
@@ -222,7 +222,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "setText('ble',bleModeText(d));"
         "setText('blesub',d.ble_enabled?('名称 '+(d.ble_device_name||'EchoSync')+(d.ble_last_error?('，'+d.ble_last_error):'')+(d.usb_present?'':'，需接入 USB 后广播')):'BLE 配网已禁用');"
         "setText('wifi',wifiModeText(d));"
-        "setText('wifisub',d.wifi_ap_active?('热点已开启，'+(d.wifi_sta_connected?('STA 已连 '+(d.wifi_sta_ssid||'')+' @ '+(d.wifi_sta_ip||'无 IP')+(d.wifi_sntp_syncing?'，SNTP 校时中':(d.wifi_time_synced?'，RTC 已校时':(d.wifi_last_error?('，'+d.wifi_last_error):'，等待 SNTP')))):(d.wifi_sta_configured?('目标 '+(d.wifi_sta_ssid||'')+(d.wifi_last_error?('，'+d.wifi_last_error):(d.wifi_sntp_syncing?'，正在校时':''))):'等待通过蓝牙或网页配置 WiFi'))):(d.usb_present?'WiFi 运行态启动中':'未接 USB，射频已停止'));"
+        "setText('wifisub',d.wifi_sta_connected?((d.wifi_sta_ssid||'')+' @ '+(d.wifi_sta_ip||'获取中')+(d.wifi_sntp_syncing?'，正在校时':(d.wifi_time_synced?'，已校时':(d.wifi_last_error?'，'+d.wifi_last_error:'，等待校时')))):(d.wifi_last_error||wifiModeText(d)));"
         "setText('module',d.chip_model+' rev '+d.chip_revision);"
         "setText('modulesub',d.chip_cores+' 核，Flash '+d.flash_size_mb+' MB，PSRAM '+psramText(d)+'，CPU '+(d.cpu_freq_mhz||'?')+' MHz');"
         "setText('memory',d.heap_free_kb+' KB 可用');"
@@ -396,7 +396,7 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "<div class=\"row\"><span>密码状态</span><span id=\"wifiPasswordState\">--</span></div>"
         "<div class=\"row\"><span>运行状态</span><span id=\"wifiRuntimeState\">--</span></div>"
         "<div class=\"row\"><span>信号强度</span><span id=\"wifiSignalState\">--</span></div>"
-        "<div class=\"hint\">保存后立即写入 NVS 并触发 WiFi 重连；SoftAP 热点保留用于本地调试。</div>"
+        "<div class=\"hint\">保存后立即写入 NVS 并触发 WiFi 重连；手机请通过蓝牙配网，设备不提供 WiFi 热点。</div>"
         "</div>"
         "</div>"
         "<div class=\"actions\"><button onclick=\"saveWifi()\">保存 WiFi 设置</button><div class=\"status\" id=\"wifiSaveState\">正在读取当前 WiFi 配置...</div></div>"
@@ -445,7 +445,7 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "</div></section>"
         "<section class=\"section\"><h2>连接状态</h2><div class=\"grid\">"
         "<div class=\"panel\"><div class=\"label\">蓝牙 BLE GATT</div><div class=\"status\" id=\"bleState\">--</div><div class=\"hint\">接入 USB 后开启广播，可通过蓝牙配置时间、增益、分段、LED 及 WiFi/WebDAV。</div></div>"
-        "<div class=\"panel\"><div class=\"label\">WiFi</div><div class=\"status\" id=\"wifiState\">--</div><div class=\"hint\">可在此页或通过 BLE 修改 SSID，实时追踪 SoftAP、STA 和 SNTP 状态。</div></div>"
+        "<div class=\"panel\"><div class=\"label\">WiFi</div><div class=\"status\" id=\"wifiState\">--</div><div class=\"hint\">可在此页或通过 BLE 修改 SSID，查看 STA 联网和 SNTP 校时状态。</div></div>"
         "<div class=\"panel\"><div class=\"label\">WebDAV 上传</div><div class=\"status\" id=\"davState\">--</div><div class=\"hint\">管理服务器地址、账号、密码、目录及连通性测试。</div></div>"
         "</div></section>"
         "<section class=\"section\"><h2>系统信息</h2><div class=\"panel stack\">"
@@ -463,7 +463,7 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "function sliceText(v){v=Number(v||0);if(v>=3600){return (v/3600).toFixed(v%3600?1:0)+' 小时';}if(v>=60){return (v/60).toFixed(v%60?1:0)+' 分钟';}return v+' 秒';}"
         "function yesNo(v){return v?'已配置':'未配置';}"
         "function bleSummary(s){if(!s.ble_enabled){return 'BLE 配网已禁用。';}const mode=s.ble_connected?'已连接':(s.ble_advertising?'广播中':(s.ble_ready?(s.usb_present?'空闲等待连接':'已就绪（需接入 USB）'):'初始化中'));return '状态：'+mode+'，名称：'+(s.ble_device_name||'EchoSync')+(s.ble_last_error?('，最近错误：'+s.ble_last_error):'。');}"
-        "function wifiSummary(s,cfg){if(!s.wifi_enabled){return 'WiFi 管理器已禁用。';}if(!s.usb_present&&!s.wifi_ap_active){return '未接入 USB：WiFi 运行态已停止。';}if(s.wifi_sta_connected){const sync=s.wifi_sntp_syncing?'SNTP 校时中':(s.wifi_time_synced?'RTC 已通过 SNTP 校时':(s.wifi_last_error||'等待 SNTP 校时'));const signal=s.wifi_ap_info_valid?(' 信号 '+s.wifi_rssi_dbm+' dBm，信道 '+s.wifi_channel+'。'):' 信号采样中。';return 'STA 已连接 '+(s.wifi_sta_ssid||'')+'，IP '+(s.wifi_sta_ip||'获取中')+'；'+sync+'。'+signal;}if(s.wifi_sta_connecting){return '正在连接 '+(s.wifi_sta_ssid||'')+(s.wifi_last_error?('（'+s.wifi_last_error+'）'):'')+(s.wifi_ap_active?'，SoftAP 仍在 192.168.4.1 可用。':'，SoftAP 当前关闭。');}if(s.wifi_ap_active&&s.wifi_sta_configured){return 'SoftAP 已启动，已保存 STA：'+(s.wifi_sta_ssid||'')+(s.wifi_last_error?('（'+s.wifi_last_error+'）'):'。');}if(s.wifi_ap_active){return 'SoftAP 已在 192.168.4.1 启动，尚未配置 STA 凭据。';}return cfg.wifi_ssid_present||cfg.wifi_password_present?'已保存 WiFi 凭据，接入 USB 后自动连接。':'尚未配置 WiFi。';}"
+        "function wifiSummary(s,cfg){if(!s.wifi_enabled){return 'WiFi 管理器已禁用。';}if(!s.usb_present){return '未接入 USB：WiFi 运行态已停止。';}if(s.wifi_sta_connected){const sync=s.wifi_sntp_syncing?'SNTP 校时中':(s.wifi_time_synced?'RTC 已通过 SNTP 校时':(s.wifi_last_error||'等待 SNTP 校时'));const signal=s.wifi_ap_info_valid?(' 信号 '+s.wifi_rssi_dbm+' dBm，信道 '+s.wifi_channel+'。'):' 信号采样中。';return 'STA 已连接 '+(s.wifi_sta_ssid||'')+'，IP '+(s.wifi_sta_ip||'获取中')+'；'+sync+'。'+signal;}if(s.wifi_sta_connecting){return '正在连接 '+(s.wifi_sta_ssid||'')+(s.wifi_last_error?('（'+s.wifi_last_error+'）'):'')+'。';}return cfg.wifi_ssid_present||cfg.wifi_password_present?'已保存 WiFi 凭据，接入 USB 后自动连接。':'尚未配置 WiFi，请通过蓝牙配网。';}"
         "function uploadSummary(s){if(s.webdav_test_running){return '测试中';}if(s.webdav_last_http_code){return 'HTTP '+s.webdav_last_http_code+(s.webdav_last_error?('（'+s.webdav_last_error+'）'):'');}if(s.webdav_last_error){return s.webdav_last_error;}return s.webdav_last_result||'空闲';}"
         "function davSummary(cfg,s){if(cfg.webdav_url_present){let parts=['URL '+yesNo(cfg.webdav_url_present),'用户名 '+yesNo(cfg.webdav_username_present),'密码 '+yesNo(cfg.webdav_password_present)];let auto=s.webdav_auto_enabled?(s.webdav_auto_running?' 自动上传运行中。':' 自动上传空闲。'):'';return '已配置（'+parts.join('，')+'）。'+(s.webdav_test_running?'正在测试上传。':(s.webdav_last_result?('最近结果：'+s.webdav_last_result+'。'):'暂无测试记录。'))+auto;}return '尚未配置 WebDAV 服务器。';}"
         "function renderSettings(cfg,status,hydrateInputs){"
@@ -517,7 +517,7 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "setText('bleState',bleSummary(status));"
         "setText('wifiState',wifiSummary(status,cfg));"
         "setText('davState',davSummary(cfg,status));"
-        "setText('softapState',(cfg.softap_ssid||'EchoSync')+' @ '+(cfg.softap_ip||'192.168.4.1'));"
+        "setText('softapState','已关闭（手机使用蓝牙配网）');"
         "setText('uploadState',cfg.upload_dir||'/');"
         "}"
         "async function refreshState(hydrateInputs){"
@@ -548,13 +548,13 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "const params=new URLSearchParams({wifi_ssid:document.getElementById('wifiSsid').value.trim(),clear_wifi_password:document.getElementById('clearWifiPassword').checked?'1':'0'});"
         "const password=document.getElementById('wifiPassword').value;"
         "if(password.length){params.set('wifi_password',password);}"
-        "const r=await fetch('/api/settings/wifi',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params.toString()});"
+        "try{const r=await fetch('/api/settings/wifi',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params.toString()});"
         "if(!r.ok){setText('wifiSaveState','保存失败：'+await r.text());return;}"
         "const d=await r.json();"
         "document.getElementById('wifiPassword').value='';"
         "document.getElementById('clearWifiPassword').checked=false;"
-        "await refreshState(true);"
-        "setText('wifiSaveState','已保存 SSID '+(d.wifi_ssid||'<已清空>')+'，密码'+(d.wifi_password_present?'已保存':'为空')+'，已触发 WiFi 重载。');"
+        "setText('wifiSaveState','已保存 SSID '+(d.wifi_ssid||'<已清空>')+'，密码'+(d.wifi_password_present?'已保存':'为空')+'。设备将重新连接；可通过蓝牙获取新地址。');"
+        "}catch(e){setText('wifiSaveState','连接已断开，无法确认保存结果。请通过蓝牙检查配置和设备地址。');}"
         "}"
         "async function saveWebdav(){"
         "const params=new URLSearchParams({"
@@ -630,8 +630,8 @@ static esp_err_t settings_api_get_handler(httpd_req_t *req)
              "\"webdav_password_present\":%s,"
              "\"upload_dir\":\"%s\","
              "\"upload_dir_present\":%s,"
-             "\"softap_ssid\":\"%s\","
-             "\"softap_ip\":\"192.168.4.1\""
+             "\"softap_ssid\":\"\","
+             "\"softap_ip\":\"\""
              "}",
              config.device_name,
              config.led_enabled ? "true" : "false",
@@ -652,8 +652,7 @@ static esp_err_t settings_api_get_handler(httpd_req_t *req)
              config.webdav_username[0] != '\0' ? "true" : "false",
              config.webdav_password[0] != '\0' ? "true" : "false",
              config.upload_dir,
-             config.upload_dir[0] != '\0' ? "true" : "false",
-             WEB_AP_SSID);
+             config.upload_dir[0] != '\0' ? "true" : "false");
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -1439,7 +1438,6 @@ static esp_err_t settings_wifi_post_handler(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "save failed");
     }
 
-    wifi_manager_reload_from_store();
     ESP_LOGI(TAG, "WiFi settings saved: ssid=%s password=%s",
              config.wifi_ssid[0] != '\0' ? config.wifi_ssid : "<cleared>",
              config.wifi_password[0] != '\0' ? "stored" : "empty");
@@ -1457,7 +1455,9 @@ static esp_err_t settings_wifi_post_handler(httpd_req_t *req)
              clear_password ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    err = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    wifi_manager_reload_from_store();
+    return err;
 }
 
 static esp_err_t settings_webdav_post_handler(httpd_req_t *req)
@@ -2112,7 +2112,7 @@ static httpd_handle_t start_webserver(void)
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &s_upload_ready_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &s_audio_gain_uri));
 
-    ESP_LOGI(TAG, "HTTP server started at http://192.168.4.1/");
+    ESP_LOGI(TAG, "HTTP server started; use the station IP reported over BLE");
 
     return server;
 }

@@ -16,7 +16,7 @@ EchoSync 录音笔内置 BLE GATT Server，供手机、小程序或 nRF Connect 
 - 广播内容：当前固件只广播设备名，不在广告包中携带自定义 Service UUID
 - 连接方式：不需要配对/加密（调试阶段）
 - 数据编码：除 GATT UUID 外，所有配置值均按 **UTF-8 文本**读写；数值字段写入十进制字符串，不写 HEX/二进制
-- 写入处理：固件会裁剪首尾空白；必填字段写空会被拒绝，可清空字段在下表单独标注
+- 写入处理：固件会裁剪首尾空白（WiFi Password 除外）；必填字段写空会被拒绝，可清空字段在下表单独标注
 
 > 本文档已按当前固件 `components/ble_config/ble_config.c`、`components/config_store/config_store.c` 以及实机 BLE 连接测试校准。
 
@@ -54,13 +54,13 @@ EchoSync 录音笔内置 BLE GATT Server，供手机、小程序或 nRF Connect 
 | `0004` | LED Enable | `10cd0004-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | 全局 LED 开关；读出 `0`/`1`；写入支持 `0`、`1`、`false`、`true`、`off`、`on`；默认 `1` |
 | `0005` | Unix Time | `10cd0005-8a31-4a60-9188-42f47f55ae10` | R/W | Text decimal | Unix 时间戳秒数，非负十进制字符串；写入后立即更新 PCF8563 RTC，来源标记为 BLE；RTC 无效时读取返回 `invalid` |
 | `0007` | WiFi SSID | `10cd0007-8a31-4a60-9188-42f47f55ae10` | R/W | Text | WiFi 名称，0~32 字节；写空字符串会清空 SSID 并同时清空 WiFi 密码；写入后触发 WiFi 重新加载配置 |
-| `0008` | WiFi Password | `10cd0008-8a31-4a60-9188-42f47f55ae10` | R/W | Text | WiFi 密码，0~64 字节；允许读取当前保存值；写空字符串会清空密码；写入后触发 WiFi 重新加载配置 |
+| `0008` | WiFi Password | `10cd0008-8a31-4a60-9188-42f47f55ae10` | R/W | Text | WiFi 密码，0~64 字节，保留首尾空白；允许读取当前保存值；写空字符串会清空密码；写入后触发 WiFi 重新加载配置 |
 | `0009` | WebDAV URL | `10cd0009-8a31-4a60-9188-42f47f55ae10` | R/W | Text | WebDAV 根地址，0~255 字节；空值表示未配置；非空时必须以 `http://` 或 `https://` 开头且不能包含空白 |
 | `000a` | WebDAV Username | `10cd000a-8a31-4a60-9188-42f47f55ae10` | R/W | Text | WebDAV 用户名，0~64 字节；写入后通知 WebDAV 客户端配置变更 |
 | `000b` | WebDAV Password | `10cd000b-8a31-4a60-9188-42f47f55ae10` | R/W | Text | WebDAV 密码，0~64 字节；允许读取当前保存值；写空字符串会清空密码；写入后通知 WebDAV 客户端配置变更 |
 | `000c` | Upload Dir | `10cd000c-8a31-4a60-9188-42f47f55ae10` | R/W | Text | WebDAV 上传目录，默认 `/`；写空字符串会归一化为 `/`；非空时必须以 `/` 开头，仅允许 ASCII 字母、数字、`/`、`-`、`_`、`.`，最长 127 字节 |
 | `0006` | Status | `10cd0006-8a31-4a60-9188-42f47f55ae10` | R | Text | 只读状态摘要，管道分隔文本，例如 `ready | connected | EchoSync | rtc updated from ble` |
-| `000f` | Device IP | `10cd000f-8a31-4a60-9188-42f47f55ae10` | R | Text | 当前设备 IP；STA 已联网时返回 STA IP，未联网但 SoftAP 开启时返回 `192.168.4.1`，无可用 IP 时返回 `0.0.0.0` |
+| `000f` | Device IP | `10cd000f-8a31-4a60-9188-42f47f55ae10` | R | Text | 当前设备 IP；STA 已联网时返回 STA IP，无可用 IP 时返回 `0.0.0.0` |
 | `0010` | PCM Profile | `10cd0010-8a31-4a60-9188-42f47f55ae10` | R/W | Text decimal | PCM 录音档位 `1`~`6`；1~4 为 16-bit 防削波直听（16/24 kHz、2x/3x），5~6 为 24-bit 1x 无压缩后期专用（16/24 kHz）；下段录音生效 |
 | `0011` | Voice Only | `10cd0011-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | 只保存人声（VAD 触发录音）；`0` 连续录音，`1` 只保存人声 |
 | `0012` | Opus Enabled | `10cd0012-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | `1`（默认）实时保存 Ogg Opus；`0` 恢复 WAV 档位。下一段生效。 |
@@ -95,7 +95,7 @@ Opus Enabled:     10cd0012-8a31-4a60-9188-42f47f55ae10
 ### 通用 Text 规则
 
 - 写入值均使用 UTF-8 文本，不需要末尾 `\0`
-- 固件会裁剪首尾空白
+- 固件会裁剪首尾空白（WiFi Password 除外）
 - 数值字段必须写十进制 ASCII 字符串，例如 `1024`、`300`、`1778980074`
 - 不要使用 nRF Connect 的 BYTE ARRAY (HEX) 写数值字段；当前固件会按文本解析，写 4 字节小端整数会被拒绝
 
@@ -205,7 +205,7 @@ ready | idle | EchoSync | err:adv start failed
 `Device IP` 为只读文本：
 
 - STA 已联网：返回 STA IP，例如 `192.168.1.23`
-- STA 未联网但 SoftAP 开启：返回 `192.168.4.1`
+- 设备不提供 WiFi 热点；手机通过 BLE 配网。
 - 当前无可用 IP：返回 `0.0.0.0`
 
 ## nRF Connect / 小程序发送方式

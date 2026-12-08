@@ -391,5 +391,5 @@ BLE UUID 对照（用于 nRF Connect 识别 `Unknown Service / Unknown Character
 * [x] SD 满策略严格按任务书执行”循环覆盖最旧 READY 文件”（已确认接受：未上传文件被覆盖属无奈之举，优先保证新录音）
 * [x] WebDAV 测试上传保持当前”每次配置变更后自动触发”，反馈链路更积极
 * [x] VBUS 驱动的 CPU 动态降频/升频策略已实现（插电 160MHz，离电 80MHz）
-* [ ] SoftAP 调试入口在接近量产时再移除
+* [x] 已移除上述早期 SoftAP 调试入口；当前仅 BLE 配网，局域网调试使用 STA IP。
 * [x] 音频压缩已选用 ADPCM（IMA/DVI ADPCM, 8kHz, 505 samples/block），体积约为 PCM 的 1/4

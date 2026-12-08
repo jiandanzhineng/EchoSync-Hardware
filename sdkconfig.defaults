@@ -33,3 +33,6 @@ CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 # FreeRTOS diagnostics
 #
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+
+# Provision through BLE; do not include the on-device Wi-Fi access point.
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
