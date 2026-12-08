@@ -1,4 +1,5 @@
 #include "ble_config.h"
+#include "echo_ble_ota.h"
 #include "ble_keepalive_policy.h"
 
 #include <ctype.h>
@@ -483,6 +484,7 @@ static int ble_config_gap_event(struct ble_gap_event *event, void *arg)
     }
 
     case BLE_GAP_EVENT_DISCONNECT: {
+        echo_ble_ota_disconnect(event->disconnect.conn.conn_handle);
         uint64_t now_ms = ble_config_now_ms();
         bool usb_present = app_state_usb_present();
         bool sleep_pending = app_state_sleep_pending();
@@ -511,6 +513,11 @@ static int ble_config_gap_event(struct ble_gap_event *event, void *arg)
                  grace_until != 0 ? "30s" : "none");
         return 0;
     }
+
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        echo_ble_ota_subscribe(event->subscribe.conn_handle, event->subscribe.attr_handle,
+                               event->subscribe.cur_notify);
+        return 0;
 
     case BLE_GAP_EVENT_ADV_COMPLETE:
         portENTER_CRITICAL(&s_ble_lock);
@@ -1118,6 +1125,7 @@ static const struct ble_gatt_svc_def s_ble_cfg_svcs[] = {
 
 static void ble_config_on_reset(int reason)
 {
+    echo_ble_ota_disconnect(BLE_HS_CONN_HANDLE_NONE);
     ESP_LOGW(TAG, "NimBLE host reset: reason=%d", reason);
     portENTER_CRITICAL(&s_ble_lock);
     s_stack_ready = false;
@@ -1383,6 +1391,8 @@ static esp_err_t ble_config_init_stack(void)
         return ESP_FAIL;
     }
 
+    esp_err_t ota_err = echo_ble_ota_init();
+    if (ota_err != ESP_OK) ESP_LOGW(TAG, "BLE OTA unavailable: %s", esp_err_to_name(ota_err));
     ble_store_config_init();
     nimble_port_freertos_init(ble_config_host_task);
     ESP_LOGI(TAG, "BLE config service initialized");

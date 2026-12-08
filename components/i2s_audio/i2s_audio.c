@@ -96,6 +96,8 @@ static opus_recording_t s_opus;
 static audio_biquad_hpf_t s_vad_hpf;
 static portMUX_TYPE s_audio_control_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_stop_for_sleep_requested;
+static bool s_pause_for_ota;
+static bool s_audio_consumer_created;
 static bool s_stopped_for_sleep = true;
 static StreamBufferHandle_t s_ring_buf;
 static bool s_recording_active;
@@ -140,12 +142,20 @@ bool i2s_audio_is_stopped_for_sleep(void)
     return stopped;
 }
 
+void i2s_audio_pause_for_ota(bool pause)
+{
+    portENTER_CRITICAL(&s_audio_control_lock);
+    s_pause_for_ota = pause;
+    if (pause) s_stopped_for_sleep = !s_audio_consumer_created;
+    portEXIT_CRITICAL(&s_audio_control_lock);
+}
+
 static bool should_stop_for_sleep(void)
 {
     bool requested = false;
 
     portENTER_CRITICAL(&s_audio_control_lock);
-    requested = s_stop_for_sleep_requested;
+    requested = s_stop_for_sleep_requested || s_pause_for_ota;
     portEXIT_CRITICAL(&s_audio_control_lock);
 
     return requested;
@@ -1005,20 +1015,16 @@ void i2s_audio_start(void)
 
     ESP_LOGI(TAG, "PSRAM ring buffer created: %u bytes", (unsigned)AUDIO_RING_BUFFER_SIZE);
 
-    app_state_update_audio_config(true, AUDIO_I2S_SAMPLE_RATE_HZ, AUDIO_WAV_BITS_PER_SAMPLE,
-                                  AUDIO_WAV_CHANNELS, "");
-
-    if (xTaskCreate(i2s_audio_producer_task, "i2s_prod", AUDIO_PRODUCER_TASK_STACK,
-                    NULL, AUDIO_PRODUCER_TASK_PRIO, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create I2S producer task");
-    }
-
-    if (xTaskCreate(i2s_audio_task, "i2s_cons", AUDIO_CONSUMER_TASK_STACK,
-                    NULL, AUDIO_CONSUMER_TASK_PRIO, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create I2S consumer task");
-        app_state_update_audio_config(false, AUDIO_I2S_SAMPLE_RATE_HZ, AUDIO_WAV_BITS_PER_SAMPLE,
-                                      AUDIO_WAV_CHANNELS, "task create failed");
-    }
+    const bool producer_ready = xTaskCreate(i2s_audio_producer_task, "i2s_prod",
+                    AUDIO_PRODUCER_TASK_STACK, NULL, AUDIO_PRODUCER_TASK_PRIO, NULL) == pdPASS;
+    const bool consumer_ready = producer_ready && xTaskCreate(i2s_audio_task, "i2s_cons",
+                    AUDIO_CONSUMER_TASK_STACK, NULL, AUDIO_CONSUMER_TASK_PRIO, NULL) == pdPASS;
+    portENTER_CRITICAL(&s_audio_control_lock);
+    s_audio_consumer_created = consumer_ready;
+    portEXIT_CRITICAL(&s_audio_control_lock);
+    if (!consumer_ready) ESP_LOGE(TAG, "Failed to create I2S tasks");
+    app_state_update_audio_config(consumer_ready, AUDIO_I2S_SAMPLE_RATE_HZ, AUDIO_WAV_BITS_PER_SAMPLE,
+                                  AUDIO_WAV_CHANNELS, consumer_ready ? "" : "task create failed");
 #else
     ESP_LOGI(TAG, "I2S audio is disabled");
 #endif

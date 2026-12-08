@@ -19,6 +19,8 @@
 #include "driver/gpio.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
 #include "esp_sleep.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -69,6 +71,39 @@ static void handle_sleep_request(void)
     esp_deep_sleep_start();
 }
 
+// Confirm a pending image only after BLE and the audio path are up.
+// A missing SD card or unavailable router does not make an image unhealthy.
+static void check_ota_boot(void)
+{
+    static bool checked;
+    static const esp_partition_t *pending;
+    static TickType_t since;
+    const TickType_t now = xTaskGetTickCount();
+    if (!checked) {
+        checked = true;
+        esp_ota_img_states_t state;
+        const esp_partition_t *running = esp_ota_get_running_partition();
+        if (esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
+            pending = running;
+            since = now;
+        }
+    }
+    if (!pending || now - since < pdMS_TO_TICKS(10000)) return;
+    echo_app_status_t status;
+    app_state_get(&status);
+    if (status.ble_ready && status.audio_ready) {
+        if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+            ESP_LOGI(TAG, "OTA boot confirmed: %s", pending->label);
+            pending = NULL;
+            return;
+        }
+    } else if (now - since < pdMS_TO_TICKS(90000)) {
+        return;
+    }
+    ESP_LOGE(TAG, "OTA boot checks failed; rolling back from %s", pending->label);
+    if (esp_ota_mark_app_invalid_rollback_and_reboot() != ESP_OK) esp_restart();
+}
+
 void app_main(void)
 {
     app_state_init();
@@ -107,6 +142,7 @@ void app_main(void)
     TickType_t next_summary_tick = xTaskGetTickCount() + pdMS_TO_TICKS(6000);
     while (1) {
         handle_sleep_request();
+        check_ota_boot();
 
         TickType_t now = xTaskGetTickCount();
         if ((int32_t)(now - next_summary_tick) >= 0) {
