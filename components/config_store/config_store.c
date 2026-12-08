@@ -286,6 +286,7 @@ static esp_err_t config_store_set_string_key(const char *key, const char *value,
 }
 
 static atomic_bool s_voice_only;
+static atomic_bool s_opus_enabled = true;
 static atomic_bool s_debug_mode;
 
 esp_err_t config_store_init(void)
@@ -302,6 +303,7 @@ esp_err_t config_store_init(void)
         uint8_t value = 0;
         if (nvs_open(CONFIG_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
             if (nvs_get_u8(handle, "voice_only", &value) == ESP_OK) atomic_store(&s_voice_only, value == 1);
+            if (nvs_get_u8(handle, "opus_enabled", &value) == ESP_OK) atomic_store(&s_opus_enabled, value != 0);
             if (nvs_get_u8(handle, "debug_mode", &value) == ESP_OK) atomic_store(&s_debug_mode, value == 1);
             nvs_close(handle);
         }
@@ -446,6 +448,15 @@ esp_err_t config_store_save(const echo_config_t *config)
 }
 
 bool config_store_voice_only(void) { return atomic_load(&s_voice_only); }
+
+bool config_store_opus_enabled(void) { return atomic_load(&s_opus_enabled); }
+
+esp_err_t config_store_set_opus_enabled(bool enabled)
+{
+    esp_err_t err = config_store_set_u8_key("opus_enabled", enabled, "Opus setting saved");
+    if (err == ESP_OK) atomic_store(&s_opus_enabled, enabled);
+    return err;
+}
 
 esp_err_t config_store_set_voice_only(bool enabled)
 {

@@ -356,11 +356,13 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "<div class=\"panel\">"
         "<label class=\"label\" for=\"sliceSeconds\">分段时长（秒）</label>"
         "<input id=\"sliceSeconds\" type=\"number\" min=\"60\" max=\"86400\" step=\"60\">"
-        "<div class=\"hint\">有效范围：60 至 86400 秒，达到时长后自动将 `.part` 封存为 `.wav`。</div>"
+        "<div class=\"hint\">有效范围：60 至 86400 秒。每段完成后封存为 .opus 或 .wav。</div>"
         "</div>"
         "<div class=\"panel\">"
-        "<label class=\"label\" for=\"pcmProfile\">PCM 录音档位</label>"
-        "<select id=\"pcmProfile\">"
+        "<label class=\"checkbox\"><input id=\"opusEnabled\" type=\"checkbox\"><span>启用录音压缩（Opus，默认开启）</span></label>"
+        "<div class=\"hint\">开启后使用 16 kHz 单声道 Opus 32 kbps；关闭后使用下方 WAV 档位。下一段录音生效。</div>"
+        "<label class=\"label\" for=\"pcmProfile\" style=\"margin-top:12px\">WAV 录音档位（关闭压缩时使用）</label>"
+        "<select id=\"pcmProfile\" style=\"width:100%;min-width:0\">"
         "<option value=\"1\">档位 1：16 kHz / 16-bit / 2x 增益（防削波）</option>"
         "<option value=\"2\">档位 2：16 kHz / 16-bit / 3x 增益（防削波）</option>"
         "<option value=\"3\">档位 3：24 kHz / 16-bit / 2x 增益（防削波）</option>"
@@ -409,6 +411,7 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "<input id=\"webdavPassword\" type=\"password\" maxlength=\"64\" placeholder=\"留空则保持当前密码不变\">"
         "<label class=\"label\" for=\"uploadDir\" style=\"margin-top:14px\">上传目录</label>"
         "<input id=\"uploadDir\" type=\"text\" maxlength=\"127\" placeholder=\"/EchoSync\">"
+        "<div class=\"hint\">录音按文件开始日期归档至 YYYY-MM-DD 子目录；时间未知时放入 undated。</div>"
         "<label class=\"checkbox\" style=\"margin-top:12px\"><input id=\"clearWebdavPassword\" type=\"checkbox\"><span>清空已保存的 WebDAV 密码</span></label>"
         "<div class=\"hint\">URL 需以 http:// 或 https:// 开头，上传目录需以 / 开头，上传前会自动尝试创建缺失目录。</div>"
         "</div>"
@@ -431,10 +434,10 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "<div class=\"row\"><span>慢写入次数</span><span id=\"uploadSlowWritesState\">--</span></div>"
         "<div class=\"row\"><span>自动上传</span><span id=\"autoUploadState\">--</span></div>"
         "<div class=\"row\"><span>删档结果</span><span id=\"deleteState\">--</span></div>"
-        "<div class=\"hint\">连接测试会向目标目录写入 <code>success_connection.txt</code>，密码在此页仅支持写入。</div>"
+        "<div class=\"hint\">连接测试会在当天的归档目录写入 <code>success_connection.txt</code>，密码在此页仅支持写入。</div>"
         "</div>"
         "</div>"
-        "<div class=\"actions\"><button onclick=\"saveWebdav()\">保存 WebDAV 设置</button><button onclick=\"testUpload()\">测试连接</button><button onclick=\"uploadReadyFile()\">上传一个就绪 WAV</button><div class=\"status\" id=\"webdavSaveState\">尚未配置 WebDAV。</div></div>"
+        "<div class=\"actions\"><button onclick=\"saveWebdav()\">保存 WebDAV 设置</button><button onclick=\"testUpload()\">测试连接</button><button onclick=\"uploadReadyFile()\">上传一个就绪录音</button><div class=\"status\" id=\"webdavSaveState\">尚未配置 WebDAV。</div></div>"
         "</section>"
         "<section class=\"section\"><h2>运行摘要</h2><div class=\"grid\">"
         "<div class=\"panel\"><div class=\"label\">录音机</div><div class=\"status\" id=\"runtimeState\">--</div></div>"
@@ -474,6 +477,7 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "document.getElementById('debugMode').checked=!!cfg.debug_mode;"
         "document.getElementById('pcmProfile').value=String(cfg.pcm_profile||1);"
         "document.getElementById('voiceOnly').checked=!!cfg.voice_only;"
+        "document.getElementById('opusEnabled').checked=cfg.opus_enabled!==false;"
         "document.getElementById('wifiSsid').value=cfg.wifi_ssid||'';"
         "document.getElementById('wifiPassword').value='';"
         "document.getElementById('clearWifiPassword').checked=false;"
@@ -483,7 +487,7 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "document.getElementById('uploadDir').value=cfg.upload_dir||'/';"
         "document.getElementById('clearWebdavPassword').checked=false;"
         "}"
-        "setText('coreState','当前：'+(cfg.device_name||'EchoSync')+' | 档位 '+(cfg.pcm_profile||1)+' | '+(cfg.voice_only?'只录人声':'连续录音')+' | 分段 '+sliceText(cfg.record_slice_seconds||300)+' | LED '+(cfg.led_enabled?'开':'关')+' | 调试模式 '+(cfg.debug_mode?'开':'关'));"
+        "setText('coreState','当前：'+(cfg.device_name||'EchoSync')+' | '+(cfg.opus_enabled!==false?'Opus 32 kbps':'WAV 档位 '+(cfg.pcm_profile||1))+' | '+(cfg.voice_only?'只录人声':'连续录音')+' | 分段 '+sliceText(cfg.record_slice_seconds||300)+' | LED '+(cfg.led_enabled?'开':'关')+' | 调试模式 '+(cfg.debug_mode?'开':'关'));"
         "setText('wifiStoredState',cfg.wifi_ssid_present?(cfg.wifi_ssid||'已保存'):'未配置');"
         "setText('wifiPasswordState',cfg.wifi_password_present?'已存入 NVS':'空 / 开放网络');"
         "setText('wifiRuntimeState',wifiSummary(status,cfg));"
@@ -532,12 +536,13 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
         "led_enabled:document.getElementById('ledEnabled').checked?'1':'0',"
         "debug_mode:document.getElementById('debugMode').checked?'1':'0',"
         "pcm_profile:document.getElementById('pcmProfile').value,"
-        "voice_only:document.getElementById('voiceOnly').checked?'1':'0'"
+        "voice_only:document.getElementById('voiceOnly').checked?'1':'0',"
+        "opus_enabled:document.getElementById('opusEnabled').checked?'1':'0'"
         "});"
         "const r=await fetch('/api/settings/core?'+params.toString(),{method:'POST'});"
         "if(!r.ok){setText('coreState','保存失败：'+await r.text());return;}"
         "const d=await r.json();"
-        "setText('coreState','已保存：'+d.device_name+' | 档位 '+d.pcm_profile+' | '+(d.voice_only?'只录人声':'连续录音')+' | 分段 '+sliceText(d.record_slice_seconds)+' | LED '+(d.led_enabled?'开':'关')+' | 调试模式 '+(d.debug_mode?'开':'关'));"
+        "setText('coreState','已保存：'+d.device_name+' | '+(d.opus_enabled?'Opus 32 kbps':'WAV 档位 '+d.pcm_profile)+' | '+(d.voice_only?'只录人声':'连续录音')+' | 分段 '+sliceText(d.record_slice_seconds)+' | LED '+(d.led_enabled?'开':'关')+' | 调试模式 '+(d.debug_mode?'开':'关'));"
         "}"
         "async function saveWifi(){"
         "const params=new URLSearchParams({wifi_ssid:document.getElementById('wifiSsid').value.trim(),clear_wifi_password:document.getElementById('clearWifiPassword').checked?'1':'0'});"
@@ -609,6 +614,7 @@ static esp_err_t settings_api_get_handler(httpd_req_t *req)
              "\"led_enabled\":%s,"
              "\"debug_mode\":%s,"
              "\"pcm_profile\":%u,"
+             "\"opus_enabled\":%s,"
              "\"voice_only\":%s,"
              "\"record_slice_seconds\":%lu,"
              "\"audio_gain_q8\":%lu,"
@@ -631,6 +637,7 @@ static esp_err_t settings_api_get_handler(httpd_req_t *req)
              config.led_enabled ? "true" : "false",
              config_store_debug_mode() ? "true" : "false",
              (unsigned)config_store_pcm_profile(),
+             config_store_opus_enabled() ? "true" : "false",
              config_store_voice_only() ? "true" : "false",
              (unsigned long)config.record_slice_seconds,
              (unsigned long)config.audio_gain_q8,
@@ -1256,6 +1263,12 @@ static esp_err_t settings_core_post_handler(httpd_req_t *req)
         pcm_profile = (uint8_t)p;
     }
 
+    char opus_value[8];
+    esp_err_t opus_arg = httpd_query_key_value(query, "opus_enabled", opus_value, sizeof(opus_value));
+    if (opus_arg != ESP_ERR_NOT_FOUND && (opus_arg != ESP_OK ||
+        (strcmp(opus_value, "0") && strcmp(opus_value, "1"))))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid opus enabled");
+
     char voice_value[8] = {0};
     bool has_voice_only = (httpd_query_key_value(query, "voice_only", voice_value, sizeof(voice_value)) == ESP_OK);
     bool voice_only = config_store_voice_only();
@@ -1311,6 +1324,9 @@ static esp_err_t settings_core_post_handler(httpd_req_t *req)
         }
     }
 
+    if (opus_arg == ESP_OK && config_store_set_opus_enabled(opus_value[0] == '1') != ESP_OK)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "save opus setting failed");
+
     app_state_update_audio_gain(gain_q8);
     app_state_update_agc_enabled(agc_enabled ? 1 : 0);
     app_state_update_agc_target(agc_target_q8);
@@ -1338,6 +1354,7 @@ static esp_err_t settings_core_post_handler(httpd_req_t *req)
              "\"led_enabled\":%s,"
              "\"debug_mode\":%s,"
              "\"pcm_profile\":%u,"
+             "\"opus_enabled\":%s,"
              "\"voice_only\":%s"
              "}",
              config.device_name,
@@ -1348,6 +1365,7 @@ static esp_err_t settings_core_post_handler(httpd_req_t *req)
              config.led_enabled ? "true" : "false",
              config_store_debug_mode() ? "true" : "false",
              (unsigned)config_store_pcm_profile(),
+             config_store_opus_enabled() ? "true" : "false",
              config_store_voice_only() ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -1738,7 +1756,6 @@ static esp_err_t files_list_handler(httpd_req_t *req)
         if (entry->d_type != DT_REG) {
             continue;
         }
-        const char *name = entry->d_name;
         count++;
     }
     rewinddir(dir);

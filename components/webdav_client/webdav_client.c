@@ -1,4 +1,5 @@
 #include "webdav_client.h"
+#include "recording_day.h"
 #include "wifi_manager.h"
 
 #include <errno.h>
@@ -323,24 +324,9 @@ static esp_err_t build_directory_url(const echo_config_t *config, char *out, siz
     return ESP_OK;
 }
 
-static esp_err_t build_target_url(const echo_config_t *config, char *out, size_t out_size)
-{
-    char directory_url[WEBDAV_TARGET_URL_MAX_LEN] = {0};
-    esp_err_t err = build_directory_url(config, directory_url, sizeof(directory_url));
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    int written = snprintf(out, out_size, "%s%s", directory_url, WEBDAV_TEST_FILENAME);
-    if (written < 0 || (size_t)written >= out_size) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-
-    return ESP_OK;
-}
-
 static esp_err_t build_target_url_for_filename(const echo_config_t *config,
                                                const char *filename,
+                                               const char *day,
                                                char *out,
                                                size_t out_size)
 {
@@ -354,7 +340,7 @@ static esp_err_t build_target_url_for_filename(const echo_config_t *config,
         return err;
     }
 
-    int written = snprintf(out, out_size, "%s%s", directory_url, filename);
+    int written = snprintf(out, out_size, "%s%s/%s", directory_url, day, filename);
     if (written < 0 || (size_t)written >= out_size) {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -691,6 +677,14 @@ static esp_err_t perform_webdav_file_put(const echo_config_t *config,
 
     esp_http_client_set_header(client, "User-Agent", "EchoSync/1.0");
     esp_http_client_set_header(client, "Content-Type", content_type ? content_type : "application/octet-stream");
+    /* The test marker may be overwritten. A recording may not. */
+    if (require_usb && esp_http_client_set_header(client, "If-None-Match", "*") != ESP_OK) {
+        fclose(file);
+        sd_card_end_session();
+        esp_http_client_cleanup(client);
+        strlcpy(error, "failed to set upload precondition", error_size);
+        return ESP_FAIL;
+    }
 
     buffer = allocate_upload_buffer();
     if (!buffer) {
@@ -837,24 +831,24 @@ static const char *path_basename_ptr(const char *path)
 }
 
 static esp_err_t ensure_remote_directory_exists(const echo_config_t *config,
+                                                const char *day,
                                                 char *error,
                                                 size_t error_size)
 {
-    if (!config || !error || error_size == 0) {
+    if (!config || !day || !error || error_size == 0) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (strcmp(config->upload_dir, "/") == 0) {
-        return ESP_OK;
-    }
-
     char base[CONFIG_STORE_WEBDAV_URL_MAX_LEN];
-    char path_copy[CONFIG_STORE_UPLOAD_DIR_MAX_LEN];
+    char path_copy[CONFIG_STORE_UPLOAD_DIR_MAX_LEN + 11];
     char current_url[WEBDAV_TARGET_URL_MAX_LEN];
 
     strlcpy(base, config->webdav_url, sizeof(base));
     trim_trailing_slashes(base);
     strlcpy(path_copy, config->upload_dir, sizeof(path_copy));
+    trim_trailing_slashes(path_copy);
+    strlcat(path_copy, "/", sizeof(path_copy));
+    strlcat(path_copy, day, sizeof(path_copy));
     current_url[0] = '\0';
 
     int base_written = snprintf(current_url, sizeof(current_url), "%s", base);
@@ -962,7 +956,11 @@ static void webdav_test_task(void *arg)
         return;
     }
 
-    err = build_target_url(&config, target_url, sizeof(target_url));
+    app_state_get_rtc_snapshot(&rtc_ready, &rtc_valid, &rtc_time, &rtc_source);
+    char day[11] = "undated";
+    if (rtc_valid && strftime(day, sizeof(day), "%Y-%m-%d", &rtc_time) == 0)
+        strlcpy(day, "undated", sizeof(day));
+    err = build_target_url_for_filename(&config, WEBDAV_TEST_FILENAME, day, target_url, sizeof(target_url));
     if (err != ESP_OK) {
         snprintf(error, sizeof(error), "invalid WebDAV config");
         webdav_client_finish(false, 0, "", "test upload failed", error);
@@ -978,13 +976,12 @@ static void webdav_test_task(void *arg)
     }
 
     app_state_get_wifi_sta_ssid(wifi_ssid, sizeof(wifi_ssid));
-    app_state_get_rtc_snapshot(&rtc_ready, &rtc_valid, &rtc_time, &rtc_source);
     build_test_payload(&config, wifi_ssid, rtc_ready, rtc_valid, &rtc_time, rtc_source,
                        payload, sizeof(payload));
     app_state_update_webdav_test(true, 0, target_url, "running test upload", NULL);
     log_webdav_memory_snapshot("before http client");
 
-    err = ensure_remote_directory_exists(&config, error, sizeof(error));
+    err = ensure_remote_directory_exists(&config, day, error, sizeof(error));
     if (err != ESP_OK) {
         webdav_client_finish(false, 0, target_url, "test upload failed", error);
         vTaskDelete(NULL);
@@ -1079,7 +1076,7 @@ static void webdav_ready_upload_task(void *arg)
                                                backoff_should_skip_cb, NULL)
         : file_state_claim_next_ready(ready_path, sizeof(ready_path));
     if (err == ESP_ERR_NOT_FOUND) {
-        webdav_client_finish(false, 0, "", "no ready file", "no READY wav available");
+        webdav_client_finish(false, 0, "", "no ready file", "no finalized recording available");
         vTaskDelete(NULL);
         return;
     }
@@ -1091,7 +1088,9 @@ static void webdav_ready_upload_task(void *arg)
     }
 
     const char *filename = path_basename_ptr(ready_path);
-    err = build_target_url_for_filename(&config, filename, target_url, sizeof(target_url));
+    char day[11];
+    recording_day(filename, day);
+    err = build_target_url_for_filename(&config, filename, day, target_url, sizeof(target_url));
     if (err != ESP_OK) {
         snprintf(error, sizeof(error), "invalid WebDAV config");
         file_state_release_upload(ready_path);
@@ -1107,7 +1106,7 @@ static void webdav_ready_upload_task(void *arg)
     app_state_update_webdav_delete("", "pending", NULL);
     log_webdav_memory_snapshot("before ready upload");
 
-    err = ensure_remote_directory_exists(&config, error, sizeof(error));
+    err = ensure_remote_directory_exists(&config, day, error, sizeof(error));
     if (err != ESP_OK) {
         file_state_release_upload(ready_path);
         if (webdav_upload_prerequisites_ready(true, NULL, 0)) {
@@ -1120,14 +1119,17 @@ static void webdav_ready_upload_task(void *arg)
     }
 
     error[0] = '\0';
+    const char *extension = strrchr(filename, '.');
     err = perform_webdav_file_put(&config, target_url, ready_path,
-                                  "audio/wav",
+                                  extension && strcmp(extension, ".opus") == 0 ? "audio/ogg" : "audio/wav",
                                   true,
                                   &http_code, error, sizeof(error));
     if (err == ESP_OK) {
         if (is_success_status(http_code)) {
             success = true;
-            strlcpy(result, "ready wav uploaded", sizeof(result));
+            strlcpy(result, "recording uploaded", sizeof(result));
+        } else if (http_code == 412) {
+            strlcpy(error, "remote recording already exists; local copy kept", sizeof(error));
         } else {
             describe_http_failure(http_code, strcmp(config.upload_dir, "/") == 0,
                                   result, sizeof(result), error, sizeof(error));
@@ -1144,7 +1146,7 @@ static void webdav_ready_upload_task(void *arg)
             strlcpy(delete_error, "delete local file failed", sizeof(delete_error));
             app_state_update_webdav_delete(ready_path, "delete failed", delete_error);
             file_state_release_upload(ready_path);
-            strlcpy(result, "ready wav uploaded, delete failed", sizeof(result));
+            strlcpy(result, "recording uploaded, delete failed", sizeof(result));
         }
         ESP_LOGI(TAG, "WebDAV ready upload succeeded: %s -> %s (%d)", ready_path, target_url, http_code);
         webdav_client_finish(true, http_code, target_url, result, NULL);

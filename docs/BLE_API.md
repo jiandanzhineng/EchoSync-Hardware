@@ -63,6 +63,7 @@ EchoSync 录音笔内置 BLE GATT Server，供手机、小程序或 nRF Connect 
 | `000f` | Device IP | `10cd000f-8a31-4a60-9188-42f47f55ae10` | R | Text | 当前设备 IP；STA 已联网时返回 STA IP，未联网但 SoftAP 开启时返回 `192.168.4.1`，无可用 IP 时返回 `0.0.0.0` |
 | `0010` | PCM Profile | `10cd0010-8a31-4a60-9188-42f47f55ae10` | R/W | Text decimal | PCM 录音档位 `1`~`6`；1~4 为 16-bit 防削波直听（16/24 kHz、2x/3x），5~6 为 24-bit 1x 无压缩后期专用（16/24 kHz）；下段录音生效 |
 | `0011` | Voice Only | `10cd0011-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | 只保存人声（VAD 触发录音）；`0` 连续录音，`1` 只保存人声 |
+| `0012` | Opus Enabled | `10cd0012-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | `1`（默认）实时保存 Ogg Opus；`0` 恢复 WAV 档位。下一段生效。 |
 
 ## 完整 UUID 对照表
 
@@ -86,6 +87,7 @@ Status:           10cd0006-8a31-4a60-9188-42f47f55ae10
 Device IP:        10cd000f-8a31-4a60-9188-42f47f55ae10
 PCM Profile:      10cd0010-8a31-4a60-9188-42f47f55ae10
 Voice Only:       10cd0011-8a31-4a60-9188-42f47f55ae10
+Opus Enabled:     10cd0012-8a31-4a60-9188-42f47f55ae10
 ```
 
 ## 数据格式详解

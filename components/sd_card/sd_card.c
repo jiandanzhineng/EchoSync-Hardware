@@ -163,6 +163,7 @@ static bool is_recording_name(const char *name)
     if (len >= 4 && strcmp(name + len - 4, ".wav") == 0) {
         return true;
     }
+    if (len > 9 && strncmp(name, "REC_", 4) == 0 && strcmp(name + len - 5, ".opus") == 0) return true;
     if (len >= 5 && strcmp(name + len - 5, ".part") == 0) {
         return true;
     }

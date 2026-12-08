@@ -1,6 +1,6 @@
 # PCM 录音档位与后期处理
 
-通过 Web 设置页或蓝牙运行 `tools/select-profile.cmd`，选择档位 **1 至 6**。Windows 蓝牙切档需要可用蓝牙及装有 `bleak` 的 Python，也可用 `python tools/pcm_profile.py 5 --address 地址` 指定录音笔。写入后读回核对，设备从下一段录音采用所选档位并记住它。
+关闭「启用录音压缩」后，通过 Web 设置页或蓝牙运行 `tools/select-profile.cmd`，选择 WAV 档位 **1 至 6**。Windows 蓝牙切档需要可用蓝牙及装有 `bleak` 的 Python，也可用 `python tools/pcm_profile.py 5 --address 地址` 指定录音笔。写入后读回核对，设备从下一段 WAV 录音采用所选档位并记住它。
 
 | 档位 | 采样率 | 位深 | 固定增益 | 端侧预处理 | 每小时体积 | 适用场景 |
 |---|---|---|---|---|---|---|
@@ -42,3 +42,8 @@ python tools/postprocess.py /path/to/raw_dir -o /path/to/clean_dir
 # 持续监控同步目录，自动后处理新上传的 WAV
 python tools/postprocess.py /path/to/raw_dir -o /path/to/clean_dir --watch
 ```
+# Opus 压缩与日期归档
+
+- Web 设置页的「启用录音压缩」默认开启；旧设备升级后没有保存过该选项时也是开启。关闭后恢复原来的 WAV 档位，配置下一段生效。
+- 压缩使用档位 2 的语音处理，16 kHz 单声道、32 kbps Opus，保存为 Ogg `.opus`。机器录音约 245 KB/分钟；要保留 24-bit 后期原音，请关闭压缩。VAD 在两个格式下均可开启。
+- WebDAV 以**录音开始日期**建 `YYYY-MM-DD/` 子目录，适用于新录音和 SD 卡待补传的旧 WAV。文件名没有有效时间时放 `undated/`；不会移动服务器上已上传的文件。

@@ -1,11 +1,13 @@
 #include "i2s_audio.h"
 #include "audio_dsp.h"
+#include "opus_recording.h"
 #include "voice_gate.h"
 
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,6 +27,12 @@
 #include "freertos/task.h"
 
 static const char *TAG = "I2SAudio";
+static atomic_bool s_encoding_opus;
+
+bool i2s_audio_encoding_opus(void)
+{
+    return atomic_load(&s_encoding_opus);
+}
 
 #define AUDIO_SD_LOCK_TIMEOUT_MS 1000
 #define AUDIO_SD_LOCK_MAX_WAIT_MS 8000
@@ -42,7 +50,7 @@ static const char *TAG = "I2SAudio";
 #define AUDIO_RING_BUFFER_SIZE (384 * 1024)
 #define AUDIO_PRODUCER_TASK_STACK 4096
 #define AUDIO_PRODUCER_TASK_PRIO 6
-#define AUDIO_CONSUMER_TASK_STACK 8192
+#define AUDIO_CONSUMER_TASK_STACK (28 * 1024)
 #define AUDIO_CONSUMER_TASK_PRIO 4
 #define AUDIO_CONSUMER_CHUNK_SAMPLES 1024U
 #define AUDIO_STARTUP_DISCARD_MS 500U
@@ -63,6 +71,7 @@ typedef struct {
     char ready_path[64];
     bool active;
     bool gated;
+    bool compressed;
 } audio_recording_t;
 
 static uint32_t s_pcm_rate = AUDIO_I2S_SAMPLE_RATE_HZ;
@@ -82,6 +91,8 @@ static uint8_t s_wav_pack_buf[AUDIO_CONSUMER_CHUNK_SAMPLES * 3U];
 static uint8_t s_ring_tail_bytes[sizeof(int32_t)];
 static size_t s_ring_tail_len;
 static audio_dsp_pipeline_t s_dsp;
+/* The consumer owns this; do not put the Ogg/page work buffers on its stack. */
+static opus_recording_t s_opus;
 static audio_biquad_hpf_t s_vad_hpf;
 static portMUX_TYPE s_audio_control_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_stop_for_sleep_requested;
@@ -302,9 +313,9 @@ static esp_err_t configure_i2s(void)
     return ESP_OK;
 }
 
-static esp_err_t select_pcm_profile(void)
+static esp_err_t select_pcm_profile(bool compressed)
 {
-    const uint8_t profile = config_store_pcm_profile();
+    const uint8_t profile = compressed ? 2 : config_store_pcm_profile();
     const audio_pcm_profile_spec_t spec = audio_dsp_get_profile_spec(profile);
     if (s_pcm_rate != spec.sample_rate_hz) {
         i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(spec.sample_rate_hz);
@@ -322,8 +333,8 @@ static esp_err_t select_pcm_profile(void)
     app_state_update_audio_gain(spec.gain_q8);
     app_state_update_agc_enabled(0);
     app_state_update_agc_gain(AUDIO_GAIN_Q8_ONE);
-    ESP_LOGI(TAG, "PCM profile %u: %lu Hz, %u-bit, gain %lux, HPF %.0f Hz, %s",
-             (unsigned)spec.profile,
+    ESP_LOGI(TAG, "%s profile %u: %lu Hz, %u-bit, gain %lux, HPF %.0f Hz, %s",
+             compressed ? "Opus" : "WAV", (unsigned)spec.profile,
              (unsigned long)spec.sample_rate_hz,
              (unsigned)spec.bits_per_sample,
              (unsigned long)(spec.gain_q8 / AUDIO_GAIN_Q8_ONE),
@@ -342,7 +353,7 @@ static esp_err_t open_segment(audio_recording_t *recording)
     }
 
 
-    err = file_state_begin_recording(recording->part_path, sizeof(recording->part_path),
+    err = file_state_begin_recording(recording->compressed, recording->part_path, sizeof(recording->part_path),
                                      recording->ready_path, sizeof(recording->ready_path));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Cannot allocate recording state: %s", esp_err_to_name(err));
@@ -370,7 +381,8 @@ static esp_err_t open_segment(audio_recording_t *recording)
         return ESP_FAIL;
     }
 
-    err = write_pcm_header(recording->file, 0);
+    err = recording->compressed ? opus_recording_open(&s_opus, recording->file)
+                                : write_pcm_header(recording->file, 0);
     if (err != ESP_OK) {
         int header_errno = errno;
         fclose(recording->file);
@@ -405,9 +417,10 @@ static esp_err_t open_segment(audio_recording_t *recording)
                 return ESP_FAIL;
             }
 
-            err = write_pcm_header(recording->file, 0);
+            err = recording->compressed ? opus_recording_open(&s_opus, recording->file)
+                                        : write_pcm_header(recording->file, 0);
             if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to write WAV header after reclaim");
+                ESP_LOGE(TAG, "Failed to initialize audio file after reclaim");
                 fclose(recording->file);
                 recording->file = NULL;
                 sd_card_unlock();
@@ -420,7 +433,7 @@ static esp_err_t open_segment(audio_recording_t *recording)
             ESP_LOGW(TAG, "Recovered SD space by deleting oldest ready file %s",
                      deleted_path[0] != '\0' ? deleted_path : "<unknown>");
         } else {
-            ESP_LOGE(TAG, "Failed to write WAV header");
+            ESP_LOGE(TAG, "Failed to initialize audio file");
             (void)file_state_abort_recording(recording->part_path);
             sd_card_end_session();
             app_state_update_audio_error("header failed");
@@ -430,6 +443,7 @@ static esp_err_t open_segment(audio_recording_t *recording)
 
     sd_card_unlock();
 
+    atomic_store(&s_encoding_opus, recording->compressed);
     recording->started_tick = xTaskGetTickCount();
     recording->last_sync_tick = recording->started_tick;
     const uint32_t gain_q8 = app_state_audio_gain_q8();
@@ -476,6 +490,11 @@ static esp_err_t write_packed_samples_locked(audio_recording_t *recording,
                                              const int32_t *samples,
                                              size_t sample_count)
 {
+    if (recording->compressed) {
+        esp_err_t err = opus_recording_write(&s_opus, samples, sample_count);
+        recording->data_bytes = s_opus.ogg.bytes;
+        return err;
+    }
     size_t offset = 0;
     while (offset < sample_count) {
         size_t chunk = sample_count - offset;
@@ -498,7 +517,8 @@ static esp_err_t start_recording(audio_recording_t *recording)
 {
     memset(recording, 0, sizeof(*recording));
     recording->gated = config_store_voice_only();
-    esp_err_t err = select_pcm_profile();
+    recording->compressed = config_store_opus_enabled();
+    esp_err_t err = select_pcm_profile(recording->compressed);
     if (err != ESP_OK) return err;
     s_frame_fill = s_history_pos = s_history_count = 0;
     if (recording->gated) {
@@ -559,6 +579,7 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
     size_t tail_samples;
     while ((tail_samples = ring_recv_samples(s_consumer_samples, AUDIO_CONSUMER_CHUNK_SAMPLES, 0)) != 0) {
         if (write_err != ESP_OK) continue;
+        if (recording->compressed && last_error && *last_error) continue;
         write_err = audio_sd_lock_with_retry(AUDIO_SD_LOCK_STOP_WAIT_MS);
         if (write_err == ESP_OK) {
             write_err = write_packed_samples_locked(recording, s_consumer_samples, tail_samples);
@@ -572,7 +593,15 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
     if (recording->file) {
         esp_err_t lock_err = audio_sd_lock_with_retry(AUDIO_SD_LOCK_STOP_WAIT_MS);
         if (lock_err == ESP_OK) {
-            header_err = write_pcm_header(recording->file, (uint32_t)recording->data_bytes);
+            if (recording->compressed) {
+                if (write_err == ESP_OK && (!last_error || !*last_error)) {
+                    header_err = opus_recording_finish(&s_opus);
+                    recording->data_bytes = s_opus.ogg.bytes;
+                    if (header_err == ESP_OK && fsync(fileno(recording->file)) != 0) header_err = ESP_FAIL;
+                }
+            } else {
+                header_err = write_pcm_header(recording->file, (uint32_t)recording->data_bytes);
+            }
             if (fclose(recording->file) != 0 && header_err == ESP_OK) {
                 header_err = ESP_FAIL;
             }
@@ -584,6 +613,8 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
             recording->file = NULL;
         }
     }
+    if (recording->compressed) opus_recording_close(&s_opus);
+    atomic_store(&s_encoding_opus, false);
 
     const bool clean_stop = disable_err == ESP_OK && write_err == ESP_OK &&
                             header_err == ESP_OK && (!last_error || last_error[0] == '\0');
@@ -607,7 +638,7 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
         ESP_LOGE(TAG, "Failed to flush remaining audio blocks: %s", esp_err_to_name(write_err));
         app_state_update_audio_stopped(recording->data_bytes, "flush write failed");
     } else if (header_err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to finalize WAV header");
+        ESP_LOGE(TAG, "Failed to finalize recording container");
         app_state_update_audio_stopped(recording->data_bytes, "finalize failed");
     } else if (file_state_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to update file state: %s", esp_err_to_name(file_state_err));
@@ -622,9 +653,9 @@ static void stop_recording(audio_recording_t *recording, const char *last_error)
         portEXIT_CRITICAL(&s_audio_control_lock);
     }
 
-    ESP_LOGI(TAG, "Recording stopped: %s, %" PRIu64 " bytes PCM (%u-bit), %" PRIu64 " overload samples",
+    ESP_LOGI(TAG, "Recording stopped: %s, %" PRIu64 " bytes %s (capture %u-bit), %" PRIu64 " overload samples",
              clean_stop && file_state_err == ESP_OK ? recording->ready_path : recording->part_path,
-             recording->data_bytes,
+             recording->data_bytes, recording->compressed ? "Opus" : "PCM",
              (unsigned)s_pcm_bits,
              recording->clipped_samples);
     set_stopped_for_sleep(should_stop_for_sleep());
@@ -637,7 +668,7 @@ static void finish_segment(audio_recording_t *recording)
     if (app_state_usb_present() && !should_stop_for_sleep()) {
         s_upload_window = true;
         wifi_manager_allow_upload(true);
-        ESP_LOGI(TAG, "PCM paused for upload: %s", recording->ready_path);
+        ESP_LOGI(TAG, "Recording paused for upload: %s", recording->ready_path);
     }
 }
 
@@ -772,11 +803,15 @@ static void write_samples(audio_recording_t *recording, const int32_t *samples, 
     esp_err_t err = audio_sd_lock_with_retry(AUDIO_SD_LOCK_MAX_WAIT_MS);
     if (err == ESP_OK) {
         err = write_packed_samples_locked(recording, samples, sample_count);
-        if (err == ESP_OK && sync) err = sync_open_wav_file_locked(recording->file, (uint32_t)recording->data_bytes);
+        if (err == ESP_OK && sync) {
+            err = recording->compressed ?
+                (fflush(recording->file) == 0 && fsync(fileno(recording->file)) == 0 ? ESP_OK : ESP_FAIL) :
+                sync_open_wav_file_locked(recording->file, (uint32_t)recording->data_bytes);
+        }
         sd_card_unlock();
     }
     if (err != ESP_OK) {
-        stop_recording(recording, "PCM write or sync failed");
+        stop_recording(recording, "audio write or sync failed");
         return;
     }
     if (sync) {
@@ -913,9 +948,10 @@ static void i2s_audio_task(void *arg)
 
         if (recording.active) {
             bool changed = recording.gated != config_store_voice_only();
+            if (!recording.file) changed |= recording.compressed != config_store_opus_enabled();
             if (recording.gated && !recording.file && xTaskGetTickCount() - last_profile_check >= pdMS_TO_TICKS(1000)) {
                 last_profile_check = xTaskGetTickCount();
-                changed |= s_current_profile != config_store_pcm_profile();
+                changed |= !recording.compressed && s_current_profile != config_store_pcm_profile();
             }
             if (changed) {
                 if (recording.file) finish_segment(&recording);

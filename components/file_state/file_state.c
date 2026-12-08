@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -12,8 +13,10 @@
 #include "app_state.h"
 #include "board_config.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "ogg_opus.h"
 #include "rtc_pcf8563.h"
 #include "sd_card.h"
 
@@ -52,6 +55,14 @@ static bool path_has_extension(const char *name, const char *ext)
     size_t ext_len = strlen(ext);
 
     return name_len >= ext_len && strcmp(name + name_len - ext_len, ext) == 0;
+}
+
+static bool path_is_ready_audio(const char *name)
+{
+    const char *base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+    return path_has_extension(name, ".wav") ||
+           (strncmp(base, "REC_", 4) == 0 && path_has_extension(name, ".opus"));
 }
 
 static bool paths_equal(const char *lhs, const char *rhs)
@@ -185,8 +196,7 @@ static esp_err_t recover_partial_file_locked(const char *part_path, bool *recove
     if (recovered) *recovered = false;
     if (removed) *removed = false;
     if (!part_path || stat(part_path, &st) != 0 ||
-        build_ready_path_from_part(part_path, ready_path, sizeof(ready_path)) != ESP_OK ||
-        path_exists_locked(ready_path)) {
+        build_ready_path_from_part(part_path, ready_path, sizeof(ready_path)) != ESP_OK) {
         return ESP_FAIL;
     }
     if (st.st_size == 0) {
@@ -199,6 +209,23 @@ static esp_err_t recover_partial_file_locked(const char *part_path, bool *recove
 
     uint8_t header[60];
     size_t got = fread(header, 1, sizeof(header), file);
+    if (got >= 4 && memcmp(header, "OggS", 4) == 0) {
+        size_t stem_len = strlen(part_path) - strlen(".part");
+        memcpy(ready_path + stem_len, ".opus", sizeof(".opus"));
+        long aligned = 0;
+        int result = path_exists_locked(ready_path) ? -1 : ogg_opus_recover(file, &aligned);
+        if (fclose(file) != 0 || result < 0) return ESP_FAIL;
+        if (result == 0) {
+            if (remove(part_path) != 0) return ESP_FAIL;
+            if (removed) *removed = true;
+            return ESP_OK;
+        }
+        if ((st.st_size != aligned && truncate(part_path, aligned) != 0) || rename(part_path, ready_path) != 0)
+            return ESP_FAIL;
+        if (recovered) *recovered = true;
+        return ESP_OK;
+    }
+    if (path_exists_locked(ready_path)) { fclose(file); return ESP_FAIL; }
     bool wave = got >= 44 && memcmp(header, "RIFF", 4) == 0 &&
                 memcmp(header + 8, "WAVEfmt ", 8) == 0 && header[22] == 1 && header[23] == 0;
     bool ima = wave && got == 60 && header[20] == 0x11 && header[21] == 0 &&
@@ -320,6 +347,8 @@ static bool stem_is_available_locked(const char *stem)
 
     build_path(stem, ".part", part_path, sizeof(part_path));
     build_path(stem, ".wav", ready_path, sizeof(ready_path));
+    if (path_exists_locked(ready_path)) return false;
+    build_path(stem, ".opus", ready_path, sizeof(ready_path));
     copy_state_paths(recording_part_path, sizeof(recording_part_path),
                      recording_ready_path, sizeof(recording_ready_path),
                      uploading_path, sizeof(uploading_path));
@@ -335,15 +364,16 @@ static bool stem_is_available_locked(const char *stem)
     return true;
 }
 
-static esp_err_t allocate_recording_paths_locked(char *part_path, size_t part_path_size,
+static esp_err_t allocate_recording_paths_locked(bool compressed, char *part_path, size_t part_path_size,
                                                  char *ready_path, size_t ready_path_size)
 {
+    const char *extension = compressed ? ".opus" : ".wav";
     char stem[32] = {0};
 
     if (rtc_pcf8563_format_timestamp(stem, sizeof(stem))) {
         if (stem_is_available_locked(stem)) {
             build_path(stem, ".part", part_path, part_path_size);
-            build_path(stem, ".wav", ready_path, ready_path_size);
+            build_path(stem, extension, ready_path, ready_path_size);
             return ESP_OK;
         }
 
@@ -352,18 +382,20 @@ static esp_err_t allocate_recording_paths_locked(char *part_path, size_t part_pa
             snprintf(candidate, sizeof(candidate), "%s_%02d", stem, suffix);
             if (stem_is_available_locked(candidate)) {
                 build_path(candidate, ".part", part_path, part_path_size);
-                build_path(candidate, ".wav", ready_path, ready_path_size);
+                build_path(candidate, extension, ready_path, ready_path_size);
                 return ESP_OK;
             }
         }
     }
 
-    for (int index = 1; index <= 9999; index++) {
+    /* Do not reuse a fallback number after the previous upload deleted its SD copy. */
+    for (int attempt = 0; attempt < 100; attempt++) {
         char candidate[32] = {0};
-        snprintf(candidate, sizeof(candidate), "REC_FALLBACK_%04d", index);
+        snprintf(candidate, sizeof(candidate), "REC_FALLBACK_%08" PRIX32 "%08" PRIX32,
+                 esp_random(), esp_random());
         if (stem_is_available_locked(candidate)) {
             build_path(candidate, ".part", part_path, part_path_size);
-            build_path(candidate, ".wav", ready_path, ready_path_size);
+            build_path(candidate, extension, ready_path, ready_path_size);
             return ESP_OK;
         }
     }
@@ -402,7 +434,7 @@ static esp_err_t refresh_inventory_locked(const char *last_error)
             continue;
         }
 
-        if (path_has_extension(entry->d_name, ".wav")) {
+        if (path_is_ready_audio(entry->d_name)) {
             if (!paths_equal(path, uploading_path) &&
                 !paths_equal(path, recording_ready_path)) {
                 ready_count++;
@@ -467,7 +499,7 @@ void file_state_register_ready_callback(file_state_ready_callback_t callback)
     portEXIT_CRITICAL(&s_state_lock);
 }
 
-esp_err_t file_state_begin_recording(char *part_path, size_t part_path_size,
+esp_err_t file_state_begin_recording(bool compressed, char *part_path, size_t part_path_size,
                                      char *ready_path, size_t ready_path_size)
 {
     if (!part_path || part_path_size == 0 || !ready_path || ready_path_size == 0) {
@@ -479,7 +511,7 @@ esp_err_t file_state_begin_recording(char *part_path, size_t part_path_size,
         return err;
     }
 
-    err = allocate_recording_paths_locked(part_path, part_path_size, ready_path, ready_path_size);
+    err = allocate_recording_paths_locked(compressed, part_path, part_path_size, ready_path, ready_path_size);
     if (err == ESP_OK) {
         set_recording_paths(part_path, ready_path);
         (void)refresh_inventory_locked(NULL);
@@ -532,8 +564,21 @@ esp_err_t file_state_keep_partial(const char *part_path)
     }
 
     clear_recording_paths();
-    (void)refresh_inventory_locked("partial file kept");
+    /* A full card or write interruption need not wait for a reboot to salvage
+     * a compressed segment. The WAV recovery policy is unchanged. */
+    bool recovered = false;
+    if (part_path[0]) {
+        FILE *header = fopen(part_path, "rb");
+        char magic[4];
+        if (header) {
+            bool opus = fread(magic, 1, sizeof(magic), header) == sizeof(magic) && !memcmp(magic, "OggS", 4);
+            fclose(header);
+            if (opus) (void)recover_partial_file_locked(part_path, &recovered, NULL);
+        }
+    }
+    (void)refresh_inventory_locked(recovered ? "recovered partial file" : "partial file kept");
     sd_card_unlock();
+    if (recovered) notify_ready_callback();
     return ESP_OK;
 }
 
@@ -592,7 +637,7 @@ esp_err_t file_state_claim_next_ready_filtered(char *ready_path, size_t ready_pa
     copy_state_paths(NULL, 0, recording_ready_path, sizeof(recording_ready_path), NULL, 0);
 
     while ((entry = readdir(dir)) != NULL) {
-        if (!path_has_extension(entry->d_name, ".wav")) {
+        if (!path_is_ready_audio(entry->d_name)) {
             continue;
         }
 
@@ -651,7 +696,7 @@ bool file_state_has_ready_filtered(file_state_path_filter_t should_skip, void *c
     bool found = false;
     struct dirent *entry = NULL;
     while ((entry = readdir(dir)) != NULL) {
-        if (!path_has_extension(entry->d_name, ".wav")) {
+        if (!path_is_ready_audio(entry->d_name)) {
             continue;
         }
 
@@ -728,7 +773,7 @@ esp_err_t file_state_delete_oldest_ready(char *deleted_path, size_t deleted_path
 
     struct dirent *entry = NULL;
     while ((entry = readdir(dir)) != NULL) {
-        if (!path_has_extension(entry->d_name, ".wav")) {
+        if (!path_is_ready_audio(entry->d_name)) {
             continue;
         }
 

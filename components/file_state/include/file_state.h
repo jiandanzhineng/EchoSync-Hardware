@@ -10,7 +10,7 @@ typedef void (*file_state_ready_callback_t)(void);
 
 void file_state_start(void);
 void file_state_register_ready_callback(file_state_ready_callback_t callback);
-esp_err_t file_state_begin_recording(char *part_path, size_t part_path_size,
+esp_err_t file_state_begin_recording(bool compressed, char *part_path, size_t part_path_size,
                                      char *ready_path, size_t ready_path_size);
 esp_err_t file_state_finalize_recording(const char *part_path, const char *ready_path);
 esp_err_t file_state_keep_partial(const char *part_path);
