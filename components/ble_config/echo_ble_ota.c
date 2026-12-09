@@ -5,8 +5,6 @@
 #include <sys/lock.h>
 
 #include "app_state.h"
-#include "driver/gpio.h"
-#include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -22,7 +20,7 @@
 
 // Hardware's 00FF / FF05 / FF06 wire format, adapted to NimBLE.
 enum { START=1, FINISH, SYNC, ABORT, LINK, READY=0x81, ACK, DONE, LINK_INFO };
-enum { OTA_OK, RECOVERY, NO_MEM, BEGIN_ERROR, BAD_PARAM, OTA_BUSY, NOT_ARMED,
+enum { OTA_OK, RECOVERY, NO_MEM, BEGIN_ERROR, BAD_PARAM, OTA_BUSY, USB_REQUIRED,
        BAD_SHA=0x10, BAD_SIZE, BAD_ZLIB, BAD_IMAGE, BAD_BOOT, BAD_WRITE, WRONG_DEVICE,
        ABORTED=0xfe };
 enum { COMPRESSED=1, SEQUENTIAL=2, FAST_LINK=4, WINDOW=8192, MAX_PACKET=512 };
@@ -33,10 +31,9 @@ static _lock_t lock;
 static TaskHandle_t worker;
 static uint16_t ctrl_handle, subscriber = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t owner = BLE_HS_CONN_HANDLE_NONE;
-static uint16_t armed_conn = BLE_HS_CONN_HANDLE_NONE;
 static phase_t phase;
-static int64_t armed_until, started, activity;
-static bool cancelled, abort_reply, sync_ack, retry_ack, finish_queued, drop_pending, usb_console_ready;
+static int64_t started, activity;
+static bool cancelled, abort_reply, sync_ack, retry_ack, finish_queued, drop_pending;
 static uint16_t fill, window, drops;
 static uint32_t raw_size, wire_size, wire_done, raw_done;
 static uint8_t flags, wanted_sha[32];
@@ -196,47 +193,19 @@ static uint8_t verify_image(void)
     return esp_ota_set_boot_partition(target)==ESP_OK ? OTA_OK : BAD_BOOT;
 }
 
-// Local physical consent: press BOOT while already running, or use the USB serial console.
-// No BLE or HTTP command can open the authorization window.
-static void poll_arm(void)
-{
-    static unsigned pressed, serial_at;
-    static const char command[]="ECHO-OTA-ARM\n";
-    bool arm=false;
-    if (gpio_get_level(GPIO_NUM_0)==0) {
-        if (pressed<3 && ++pressed==3) arm=true;
-    } else pressed=0;
-    uint8_t bytes[64];
-    int count=usb_console_ready ? usb_serial_jtag_read_bytes(bytes,sizeof(bytes),0) : 0;
-    for (int i=0;i<count;i++) {
-        if (bytes[i]==(uint8_t)command[serial_at]) {
-            if (++serial_at==sizeof(command)-1) { arm=true; serial_at=0; }
-        } else serial_at=bytes[i]=='E' ? 1 : 0;
-    }
-    if (!arm || !app_state_usb_present()) return;
-    _lock_acquire(&lock);
-    if (phase==IDLE && subscriber!=BLE_HS_CONN_HANDLE_NONE) {
-        armed_conn=subscriber;
-        armed_until=esp_timer_get_time()+60000000;
-        ESP_LOGI(TAG,"BLE OTA armed for one attempt (60 seconds)");
-    }
-    _lock_release(&lock);
-}
-
 static void ota_task(void *unused)
 {
     (void)unused;
     for (;;) {
         ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(100));
-        poll_arm();
         bool usb=app_state_usb_present();
+        bool sleeping=app_state_sleep_pending();
         _lock_acquire(&lock);
-        if (!usb) armed_until=0;
         phase_t step=phase;
         uint16_t conn=owner, chunk=fill;
         bool synced=sync_ack, reply=abort_reply;
         int64_t now=esp_timer_get_time();
-        bool stop=cancelled || !usb || now-activity>60000000 || now-started>900000000;
+        bool stop=cancelled || !usb || sleeping || now-activity>60000000 || now-started>900000000;
         _lock_release(&lock);
         if (step==IDLE) continue;
         if (stop) {
@@ -307,11 +276,10 @@ static int ota_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
         uint32_t raw=get32(packet+4), wire=get32(packet+8);
         uint8_t opts=packet[1];
         if (phase!=IDLE) status=OTA_BUSY;
-        else if (!app_state_usb_present() || conn!=armed_conn || !armed_until || now>=armed_until) status=NOT_ARMED;
+        else if (!app_state_usb_present() || app_state_sleep_pending()) status=USB_REQUIRED;
         else if ((opts & ~(COMPRESSED|SEQUENTIAL|FAST_LINK)) || raw<256 || raw>0x300000 ||
                  !wire || wire>0x300000 || (!(opts&COMPRESSED) && wire!=raw)) status=BAD_PARAM;
         else {
-            armed_until=0;
             owner=conn;
             flags=opts; raw_size=raw; wire_size=wire;
             memcpy(wanted_sha,packet+12,sizeof(wanted_sha));
@@ -385,7 +353,6 @@ void echo_ble_ota_subscribe(uint16_t conn, uint16_t attr, bool enabled)
         if (subscriber==BLE_HS_CONN_HANDLE_NONE) subscriber=conn;
     } else if (subscriber==conn) {
         subscriber=BLE_HS_CONN_HANDLE_NONE;
-        armed_until=0;
         if (owner==conn && phase!=COMMIT) cancelled=true;
     }
     _lock_release(&lock);
@@ -396,7 +363,6 @@ void echo_ble_ota_disconnect(uint16_t conn)
     _lock_acquire(&lock);
     if (subscriber==conn || conn==BLE_HS_CONN_HANDLE_NONE) {
         subscriber=BLE_HS_CONN_HANDLE_NONE;
-        armed_until=0;
     }
     if ((owner==conn || conn==BLE_HS_CONN_HANDLE_NONE) && phase!=COMMIT) cancelled=true;
     _lock_release(&lock);
@@ -405,11 +371,6 @@ void echo_ble_ota_disconnect(uint16_t conn)
 esp_err_t echo_ble_ota_init(void)
 {
     if (!esp_ota_get_next_update_partition(NULL)) return ESP_OK;
-    gpio_config_t input={.pin_bit_mask=1ULL<<GPIO_NUM_0,.mode=GPIO_MODE_INPUT,.pull_up_en=GPIO_PULLUP_ENABLE};
-    if (gpio_config(&input)!=ESP_OK) return ESP_FAIL;
-    usb_serial_jtag_driver_config_t usb_cfg={.tx_buffer_size=128,.rx_buffer_size=128};
-    usb_console_ready=usb_serial_jtag_driver_install(&usb_cfg)==ESP_OK;
-    if (!usb_console_ready) ESP_LOGW(TAG,"USB OTA authorization unavailable; use BOOT");
     if (xTaskCreate(ota_task,"echo_ble_ota",4096,NULL,5,&worker)!=pdPASS) return ESP_ERR_NO_MEM;
     if (ble_gatts_count_cfg(ota_service)!=0 || ble_gatts_add_svcs(ota_service)!=0) return ESP_FAIL;
     return ESP_OK;

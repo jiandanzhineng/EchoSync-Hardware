@@ -50,30 +50,27 @@ async def transfer(address, image, raw=False, probe_only=False, abort_after_star
         if chunk <= 0:
             raise RuntimeError("Invalid negotiated OTA packet size")
         print(f"MTU {mtu}; data chunks up to {chunk} bytes", flush=True)
-        if not probe_only:
-            if arm_port:
-                import serial
-                link = serial.Serial(port=None, baudrate=115200, timeout=1, write_timeout=2)
-                link.dtr = link.rts = False
-                link.port = arm_port
-                with link:
-                    link.write(b"ECHO-OTA-ARM\n")
-                    link.flush()
-                    await asyncio.sleep(0.65)
-            else:
-                await asyncio.to_thread(input, "With USB plugged in, hold BOOT for 0.5 s and release, then press Enter: ")
+        if probe_only:
+            print("Probe complete (LINK/MTU ok; no START sent)", flush=True)
+            return
+        if arm_port:
+            import serial
+            link = serial.Serial(port=None, baudrate=115200, timeout=1, write_timeout=2)
+            link.dtr = link.rts = False
+            link.port = arm_port
+            with link:
+                link.write(b"ECHO-OTA-ARM\n")
+                link.flush()
+                await asyncio.sleep(0.65)
         request = struct.pack("<BBHII32s", 1, 6 if raw else 7, 8192, len(image), len(wire), digest)
         await client.write_gatt_char(CTRL, request, response=True)
         ready = await event(0x81, 35)
-        if probe_only:
-            if ready[1] != 6:
-                if ready[1] == 0:
-                    await client.write_gatt_char(CTRL, b"\x04", response=True)
-                raise RuntimeError(f"Expected NOT_ARMED, got {ready[1]:#x}")
-            print("Not armed: update was rejected", flush=True)
-            return
         if ready[1] != 0:
-            raise RuntimeError(f"START rejected: {ready[1]:#x} (0x06 means not locally armed)")
+            raise RuntimeError(
+                f"START rejected: {ready[1]:#x} "
+                "(0x06: USB power required / sleep pending on v1.0.1+, "
+                "or not locally armed on legacy v1.0.0 — retry with --arm-port)"
+            )
         window = struct.unpack_from("<H", ready, 4)[0]
         print(f"READY: window {window}, wire {len(wire)}, image {len(image)}", flush=True)
         if abort_after_start:
@@ -125,10 +122,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("address", help="BLE device address (Windows/Linux) or UUID (macOS)")
     parser.add_argument("image", type=Path, help="EchoSync app .bin, not a merged flash image")
-    parser.add_argument("--arm-port", help="Arm via the connected device USB serial port instead of BOOT")
+    parser.add_argument("--arm-port",
+                        help="Legacy v1.0.0 only: send serial arm command via USB COM port before START (requires pyserial)")
     parser.add_argument("--raw", action="store_true", help="Send firmware without zlib compression")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--probe-only", action="store_true")
+    mode.add_argument("--probe-only", action="store_true", help="Connect and query LINK/MTU without starting OTA")
     mode.add_argument("--abort-after-start", action="store_true")
     mode.add_argument("--bad-hash", action="store_true")
     args = parser.parse_args()
