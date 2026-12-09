@@ -16,6 +16,7 @@
 #include "app_state.h"
 #include "board_config.h"
 #include "config_store.h"
+#include "esp_app_desc.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -68,6 +69,7 @@ typedef enum {
     BLE_CFG_CHAR_PCM_PROFILE,
     BLE_CFG_CHAR_VOICE_ONLY,
     BLE_CFG_CHAR_OPUS_ENABLED,
+    BLE_CFG_CHAR_FIRMWARE_VERSION,
 } ble_cfg_char_id_t;
 
 static const ble_uuid128_t s_ble_cfg_service_uuid =
@@ -121,6 +123,9 @@ static const ble_uuid128_t s_voice_only_uuid =
 static const ble_uuid128_t s_opus_enabled_uuid =
     BLE_UUID128_INIT(0x10, 0xae, 0x55, 0x7f, 0xf4, 0x42, 0x88, 0x91,
                      0x60, 0x4a, 0x31, 0x8a, 0x12, 0x00, 0xcd, 0x10);
+static const ble_uuid128_t s_firmware_version_uuid =
+    BLE_UUID128_INIT(0x10, 0xae, 0x55, 0x7f, 0xf4, 0x42, 0x88, 0x91,
+                     0x60, 0x4a, 0x31, 0x8a, 0x13, 0x00, 0xcd, 0x10);
 static const ble_uuid128_t s_pcm_profile_uuid =
     BLE_UUID128_INIT(0x10, 0xae, 0x55, 0x7f, 0xf4, 0x42, 0x88, 0x91,
                      0x60, 0x4a, 0x31, 0x8a, 0x10, 0x00, 0xcd, 0x10);
@@ -622,6 +627,8 @@ static int ble_config_access(uint16_t conn_handle, uint16_t attr_handle,
         }
         case BLE_CFG_CHAR_VOICE_ONLY:
             return ble_config_append_text(ctxt->om, config_store_voice_only() ? "1" : "0");
+        case BLE_CFG_CHAR_FIRMWARE_VERSION:
+            return ble_config_append_text(ctxt->om, esp_app_get_description()->version);
         case BLE_CFG_CHAR_OPUS_ENABLED:
             return ble_config_append_text(ctxt->om, config_store_opus_enabled() ? "1" : "0");
         case BLE_CFG_CHAR_PCM_PROFILE:
@@ -1115,6 +1122,12 @@ static const struct ble_gatt_svc_def s_ble_cfg_svcs[] = {
                 .uuid = &s_ble_cfg_device_ip_uuid.u,
                 .access_cb = ble_config_access,
                 .arg = (void *)(intptr_t)BLE_CFG_CHAR_DEVICE_IP,
+                .flags = BLE_GATT_CHR_F_READ,
+            },
+            {
+                .uuid = &s_firmware_version_uuid.u,
+                .access_cb = ble_config_access,
+                .arg = (void *)(intptr_t)BLE_CFG_CHAR_FIRMWARE_VERSION,
                 .flags = BLE_GATT_CHR_F_READ,
             },
             { 0 }
