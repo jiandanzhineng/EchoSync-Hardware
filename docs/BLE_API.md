@@ -51,7 +51,7 @@ EchoSync 录音笔内置 BLE GATT Server，供手机、小程序或 nRF Connect 
 | `000d` | AGC Enable | `10cd000d-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | 自动增益控制开关；读出 `0`/`1`；写入支持 `0`、`1`、`false`、`true`、`off`、`on`；默认 `1` |
 | `000e` | AGC Target | `10cd000e-8a31-4a60-9188-42f47f55ae10` | R/W | Text decimal | AGC 目标电平；允许 `4096`（Loud/低增益）、`8192`（Normal）、`16384`（Quiet/高增益）；默认 `8192` |
 | `0003` | Slice Seconds | `10cd0003-8a31-4a60-9188-42f47f55ae10` | R/W | Text decimal | 录音分片间隔秒数，范围 `60`~`86400`；默认 `300` |
-| `0004` | LED Enable | `10cd0004-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | 全局 LED 开关；读出 `0`/`1`；写入支持 `0`、`1`、`false`、`true`、`off`、`on`；默认 `1` |
+| `0004` | LED Enable | `10cd0004-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | 读出 LED 开关设置 `0`/`1`；写入支持 `0`、`1`、`false`、`true`、`off`、`on`；默认 `1`。启动前 10 秒正常显示灯效，之后按最新设置运行 |
 | `0005` | Unix Time | `10cd0005-8a31-4a60-9188-42f47f55ae10` | R/W | Text decimal | Unix 时间戳秒数，非负十进制字符串；写入后立即更新 PCF8563 RTC，来源标记为 BLE；RTC 无效时读取返回 `invalid` |
 | `0007` | WiFi SSID | `10cd0007-8a31-4a60-9188-42f47f55ae10` | R/W | Text | WiFi 名称，0~32 字节；写空字符串会清空 SSID 并同时清空 WiFi 密码；写入后触发 WiFi 重新加载配置 |
 | `0008` | WiFi Password | `10cd0008-8a31-4a60-9188-42f47f55ae10` | R/W | Text | WiFi 密码，0~64 字节，保留首尾空白；允许读取当前保存值；写空字符串会清空密码；写入后触发 WiFi 重新加载配置 |
@@ -155,7 +155,7 @@ Firmware Version: 10cd0013-8a31-4a60-9188-42f47f55ae10
 
 ```text
 读取：
-  0 -> LED 全局关闭
+  0 -> 启动前 10 秒正常指示，之后关闭
   1 -> LED 正常指示
 
 写入可用：
