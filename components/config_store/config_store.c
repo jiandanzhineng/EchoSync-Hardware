@@ -477,16 +477,16 @@ esp_err_t config_store_set_debug_mode(bool enabled)
 uint8_t config_store_pcm_profile(void)
 {
     nvs_handle_t handle;
-    uint8_t profile = CONFIG_STORE_PCM_PROFILE_MIN;
+    uint8_t profile = CONFIG_STORE_PCM_PROFILE_DEFAULT;
     if (nvs_open(CONFIG_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
         if (nvs_get_u8(handle, "pcm_profile", &profile) != ESP_OK) {
-            profile = CONFIG_STORE_PCM_PROFILE_MIN;
+            profile = CONFIG_STORE_PCM_PROFILE_DEFAULT;
         }
         nvs_close(handle);
     }
     return profile >= CONFIG_STORE_PCM_PROFILE_MIN && profile <= CONFIG_STORE_PCM_PROFILE_MAX
                ? profile
-               : CONFIG_STORE_PCM_PROFILE_MIN;
+               : CONFIG_STORE_PCM_PROFILE_DEFAULT;
 }
 
 esp_err_t config_store_set_pcm_profile(uint8_t profile)
