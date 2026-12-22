@@ -65,6 +65,7 @@ EchoSync 录音笔内置 BLE GATT Server，供手机、小程序或 nRF Connect 
 | `0011` | Voice Only | `10cd0011-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | 只保存人声（VAD 触发录音）；`0` 连续录音，`1` 只保存人声 |
 | `0012` | Opus Enabled | `10cd0012-8a31-4a60-9188-42f47f55ae10` | R/W | Text bool | `1`（默认）实时保存 Ogg Opus；`0` 恢复 WAV 档位。下一段生效。 |
 | `0013` | Firmware Version | `10cd0013-8a31-4a60-9188-42f47f55ae10` | R | Text | 当前启动固件的版本，例如 `v1.0.0`。旧固件可能没有此特征。 |
+| `0014` | Battery | `10cd0014-8a31-4a60-9188-42f47f55ae10` | R | Text | 电池电量与供电状态，格式 `pct=76|mv=3945|usb=0|low=0`，采样无效时返回 `invalid|usb=0|low=0`。旧固件可能没有此特征。 |
 
 ## 完整 UUID 对照表
 
@@ -90,6 +91,7 @@ PCM Profile:      10cd0010-8a31-4a60-9188-42f47f55ae10
 Voice Only:       10cd0011-8a31-4a60-9188-42f47f55ae10
 Opus Enabled:     10cd0012-8a31-4a60-9188-42f47f55ae10
 Firmware Version: 10cd0013-8a31-4a60-9188-42f47f55ae10
+Battery:          10cd0014-8a31-4a60-9188-42f47f55ae10
 ```
 
 ## 数据格式详解

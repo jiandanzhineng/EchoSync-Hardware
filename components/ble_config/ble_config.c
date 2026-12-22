@@ -70,6 +70,7 @@ typedef enum {
     BLE_CFG_CHAR_VOICE_ONLY,
     BLE_CFG_CHAR_OPUS_ENABLED,
     BLE_CFG_CHAR_FIRMWARE_VERSION,
+    BLE_CFG_CHAR_BATTERY,
 } ble_cfg_char_id_t;
 
 static const ble_uuid128_t s_ble_cfg_service_uuid =
@@ -126,6 +127,9 @@ static const ble_uuid128_t s_opus_enabled_uuid =
 static const ble_uuid128_t s_firmware_version_uuid =
     BLE_UUID128_INIT(0x10, 0xae, 0x55, 0x7f, 0xf4, 0x42, 0x88, 0x91,
                      0x60, 0x4a, 0x31, 0x8a, 0x13, 0x00, 0xcd, 0x10);
+static const ble_uuid128_t s_battery_uuid =
+    BLE_UUID128_INIT(0x10, 0xae, 0x55, 0x7f, 0xf4, 0x42, 0x88, 0x91,
+                     0x60, 0x4a, 0x31, 0x8a, 0x14, 0x00, 0xcd, 0x10);
 static const ble_uuid128_t s_pcm_profile_uuid =
     BLE_UUID128_INIT(0x10, 0xae, 0x55, 0x7f, 0xf4, 0x42, 0x88, 0x91,
                      0x60, 0x4a, 0x31, 0x8a, 0x10, 0x00, 0xcd, 0x10);
@@ -360,6 +364,40 @@ static int ble_config_append_text(struct os_mbuf *om, const char *text)
     size_t len = text ? strlen(text) : 0;
     return os_mbuf_append(om, text ? text : "", len) == 0 ?
            0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static int ble_config_battery_percent_from_mv(int mv)
+{
+    static const struct {
+        int mv;
+        int pct;
+    } k_lut[] = {
+        { 4200, 100 },
+        { 4100, 92 },
+        { 4000, 82 },
+        { 3900, 70 },
+        { 3800, 56 },
+        { 3700, 40 },
+        { 3600, 24 },
+        { 3500, 12 },
+        { 3400, 5 },
+        { 3300, 0 },
+    };
+    if (mv >= k_lut[0].mv) {
+        return 100;
+    }
+    const size_t n = sizeof(k_lut) / sizeof(k_lut[0]);
+    if (mv <= k_lut[n - 1].mv) {
+        return 0;
+    }
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (mv >= k_lut[i + 1].mv) {
+            int dv = k_lut[i].mv - k_lut[i + 1].mv;
+            int dp = k_lut[i].pct - k_lut[i + 1].pct;
+            return k_lut[i + 1].pct + ((mv - k_lut[i + 1].mv) * dp + dv / 2) / dv;
+        }
+    }
+    return 0;
 }
 
 static int ble_config_start_advertising(bool use_battery_interval,
@@ -629,6 +667,23 @@ static int ble_config_access(uint16_t conn_handle, uint16_t attr_handle,
             return ble_config_append_text(ctxt->om, config_store_voice_only() ? "1" : "0");
         case BLE_CFG_CHAR_FIRMWARE_VERSION:
             return ble_config_append_text(ctxt->om, esp_app_get_description()->version);
+        case BLE_CFG_CHAR_BATTERY: {
+            echo_app_status_t status;
+            app_state_get(&status);
+            if (status.battery_valid) {
+                int pct = ble_config_battery_percent_from_mv(status.battery_voltage_mv);
+                snprintf(text, sizeof(text), "pct=%d|mv=%d|usb=%d|low=%d",
+                         pct,
+                         status.battery_voltage_mv,
+                         status.usb_present ? 1 : 0,
+                         status.battery_low ? 1 : 0);
+            } else {
+                snprintf(text, sizeof(text), "invalid|usb=%d|low=%d",
+                         status.usb_present ? 1 : 0,
+                         status.battery_low ? 1 : 0);
+            }
+            return ble_config_append_text(ctxt->om, text);
+        }
         case BLE_CFG_CHAR_OPUS_ENABLED:
             return ble_config_append_text(ctxt->om, config_store_opus_enabled() ? "1" : "0");
         case BLE_CFG_CHAR_PCM_PROFILE:
@@ -1128,6 +1183,12 @@ static const struct ble_gatt_svc_def s_ble_cfg_svcs[] = {
                 .uuid = &s_firmware_version_uuid.u,
                 .access_cb = ble_config_access,
                 .arg = (void *)(intptr_t)BLE_CFG_CHAR_FIRMWARE_VERSION,
+                .flags = BLE_GATT_CHR_F_READ,
+            },
+            {
+                .uuid = &s_battery_uuid.u,
+                .access_cb = ble_config_access,
+                .arg = (void *)(intptr_t)BLE_CFG_CHAR_BATTERY,
                 .flags = BLE_GATT_CHR_F_READ,
             },
             { 0 }
